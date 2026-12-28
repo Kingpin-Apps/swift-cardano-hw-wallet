@@ -65,6 +65,7 @@ let package = Package(
             dependencies: [
                 "CardanoHWKit",
                 .product(name: "SwiftCardanoCore", package: "swift-cardano-core"),
+                .product(name: "SwiftCardanoChain", package: "swift-cardano-chain"),
             ]
         ),
         .testTarget(
