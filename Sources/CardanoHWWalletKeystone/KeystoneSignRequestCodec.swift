@@ -12,8 +12,16 @@ public enum KeystoneSignRequestCodec {
 
     /// Map a ``HardwareSignRequest`` into Keystone's `CardanoSignRequest`. Each spent UTxO becomes a
     /// Keystone `Utxo` carrying the input's derivation path (so the device knows which key to sign
-    /// with) and the wallet's master fingerprint. `certKeys` is empty for plain payment sends.
+    /// with) and the wallet's master fingerprint. The stake keys of the certificates and withdrawals go
+    /// into `certKeys`: the device signs with the UTxO paths and those, and with nothing else.
+    ///
+    /// The device is sent the whole transaction and signs whatever it holds, so a feature outside the
+    /// supported scope is refused here, as it is for the other devices.
     public static func cardanoSignRequest(from request: HardwareSignRequest) throws -> CardanoSignRequest {
+        if let feature = HardwareSigningScope.unsupportedFeature(in: request.unsigned.transactionBody, allowsMetadata: true) {
+            throw HardwareWalletError.invalidRequest(HardwareSigningScope.message(for: feature))
+        }
+        let signers = try request.signers()
         let signData = try request.signDataHex()
         let xfp = request.masterFingerprint.toHex
 
@@ -22,9 +30,12 @@ public enum KeystoneSignRequestCodec {
             guard let path = request.addressPaths[address] else {
                 throw HardwareWalletError.invalidRequest("No derivation path for input address \(address).")
             }
+            guard let index = UInt32(exactly: utxo.input.index) else {
+                throw HardwareWalletError.invalidRequest("Input index \(utxo.input.index) is out of range.")
+            }
             return CardanoSignRequest.Utxo(
                 transactionHash: utxo.input.transactionId.payload.toHex,
-                index: UInt32(utxo.input.index),
+                index: index,
                 amount: String(utxo.output.amount.coin),
                 xfp: xfp,
                 hdPath: path,
@@ -32,11 +43,15 @@ public enum KeystoneSignRequestCodec {
             )
         }
 
+        let certKeys = signers.filter(\.isStakeKey).map {
+            CardanoSignRequest.CertKey(keyHash: $0.keyHash.toHex, xfp: xfp, keyPath: $0.path)
+        }
+
         return CardanoSignRequest(
             requestId: request.requestId,
             signData: signData,
             utxos: utxos,
-            certKeys: [],
+            certKeys: certKeys,
             origin: request.origin
         )
     }

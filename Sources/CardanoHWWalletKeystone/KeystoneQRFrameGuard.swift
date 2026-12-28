@@ -1,13 +1,18 @@
 import Foundation
 
-/// Screens a scanned Keystone QR frame before it reaches the UR fountain decoder.
+/// Screens a scanned Keystone QR frame before it reaches the UR decoder.
 ///
 /// URKit trusts the fountain-part header of a multi-part UR (`ur:<type>/<n>-<m>/<body>`): it narrows
 /// the header's 64-bit numbers with trapping conversions and assumes the message length fits the
 /// fragments, so one crafted frame on camera can crash the app. This guard decodes the header itself
 /// (Bytewords minimal style, then the 5-element CBOR array `[seqNum, seqLen, messageLen, checksum,
 /// fragment]`) and rejects any frame whose values are out of range, so only well-formed headers reach
-/// the decoder. Single-part URs skip the fountain decoder and pass through unchanged.
+/// the decoder.
+///
+/// The CBOR decoder behind URKit trusts lengths and nesting in the same way: a byte string of 2^64-1
+/// bytes traps, and a few kilobytes of nested arrays overflow the stack. ``screenPayload(_:maxDepth:)``
+/// walks the payload first, without recursion. ``validate(_:)`` applies it to single-part URs; the
+/// payload of a multi-part UR is screened by the caller once its fragments are joined.
 enum KeystoneQRFrameGuard {
     /// The most fragments a Keystone frame may announce. Real Keystone signature and account-export
     /// QRs use a handful; the cap also bounds the decoder's per-part allocations.
@@ -22,7 +27,10 @@ enum KeystoneQRFrameGuard {
         let lowered = scanned.lowercased()
         guard lowered.hasPrefix("ur:") else { return }   // not a UR; the SDK rejects it
         let components = lowered.dropFirst(3).split(separator: "/").map(String.init)
-        guard components.count == 3 else { return }      // single-part or malformed; no fountain header
+        if components.count == 2 {                       // single-part: the body is the payload itself
+            return try screenPayload(try decodeMinimalBytewords(components[1]))
+        }
+        guard components.count == 3 else { return }      // malformed; the decoder rejects it
         let sequence = components[1].split(separator: "-", omittingEmptySubsequences: false)
         guard sequence.count == 2, let uriNum = UInt64(sequence[0]), let uriLen = UInt64(sequence[1]) else {
             throw RejectedFrame(reason: "bad sequence component")
@@ -49,6 +57,53 @@ enum KeystoneQRFrameGuard {
         guard uriNum == seqNum, uriLen == seqLen else {
             throw RejectedFrame(reason: "sequence component does not match the fountain header")
         }
+    }
+
+    // MARK: - Payload
+
+    /// How deeply a payload may nest. A Keystone account export, the deepest payload in use, needs
+    /// about ten levels.
+    static let maxPayloadDepth = 32
+
+    /// Checks that `bytes` is exactly one CBOR item whose lengths fit the data and which nests at most
+    /// `maxDepth` levels deep, so that a decoder that trusts both can read it.
+    static func screenPayload(_ bytes: [UInt8], maxDepth: Int = maxPayloadDepth) throws {
+        var reader = CBORHeaderReader(bytes: bytes)
+        var open: [UInt64] = []      // items still to come in each enclosing array, map or tag
+        repeat {
+            let (majorType, value) = try reader.head()
+            let remaining = UInt64(reader.remaining)
+            var children: UInt64 = 0
+            switch majorType {
+            case 0, 1:
+                break
+            case 2, 3:
+                guard value <= remaining else { throw RejectedFrame(reason: "string overruns the payload") }
+                reader.index += Int(value)
+            case 4:
+                guard value <= remaining else { throw RejectedFrame(reason: "array overruns the payload") }
+                children = value
+            case 5:
+                guard value <= remaining / 2 else { throw RejectedFrame(reason: "map overruns the payload") }
+                children = value * 2
+            case 6:
+                children = 1
+            default:
+                // false, true and null. Keystone payloads carry no floating-point numbers.
+                guard (20...22).contains(value) else { throw RejectedFrame(reason: "unsupported simple value") }
+            }
+            if children > 0 {
+                guard open.count < maxDepth else { throw RejectedFrame(reason: "payload nests too deeply") }
+                open.append(children)
+                continue
+            }
+            // This item is complete, and so is every container it was the last item of.
+            while let last = open.last {
+                if last > 1 { open[open.count - 1] = last - 1; break }
+                open.removeLast()
+            }
+        } while !open.isEmpty
+        guard reader.remaining == 0 else { throw RejectedFrame(reason: "trailing bytes after the payload") }
     }
 
     // MARK: - Bytewords (minimal style: first and last letter of each word)
@@ -100,14 +155,22 @@ enum KeystoneQRFrameGuard {
         let bytes: [UInt8]
         var index = 0
 
+        var remaining: Int { bytes.count - index }
+
         private mutating func head(majorType: UInt8) throws -> UInt64 {
+            let (type, value) = try head()
+            guard type == majorType else { throw RejectedFrame(reason: "unexpected CBOR type") }
+            return value
+        }
+
+        mutating func head() throws -> (majorType: UInt8, value: UInt64) {
             guard index < bytes.count else { throw RejectedFrame(reason: "truncated CBOR") }
             let initial = bytes[index]; index += 1
-            guard initial >> 5 == majorType else { throw RejectedFrame(reason: "unexpected CBOR type") }
+            let majorType = initial >> 5
             let info = initial & 0x1f
             let width: Int
             switch info {
-            case 0..<24: return UInt64(info)
+            case 0..<24: return (majorType, UInt64(info))
             case 24: width = 1
             case 25: width = 2
             case 26: width = 4
@@ -117,7 +180,7 @@ enum KeystoneQRFrameGuard {
             guard bytes.count - index >= width else { throw RejectedFrame(reason: "truncated CBOR") }
             var value: UInt64 = 0
             for _ in 0..<width { value = value << 8 | UInt64(bytes[index]); index += 1 }
-            return value
+            return (majorType, value)
         }
 
         mutating func arrayCount() throws -> UInt64 { try head(majorType: 4) }
