@@ -31,12 +31,18 @@ frames and ingests the device's signature frames, yielding a witness set to merg
 let qr = try KeystoneQRSession(request: request)
 let frame = qr.nextFrame()                       // render this as an animated QR; call repeatedly
 switch try qr.ingest(scanned: scannedURString) { // feed camera scans back
-case .witnessSet(let hex):
+case .complete(let hex):
     let signedTxHex = try WitnessMerge.mergedCBORHex(unsigned: request.unsigned, witnessSetHex: hex)
-case .incomplete:
+case .needMore:
     break                                        // keep scanning
 }
 ```
+
+Every scanned frame is checked before the SDK decodes it, and so is the message that several frames add
+up to. A frame that is refused throws, and the next one starts a new scan.
+
+> Important: The firmware does not list the native tokens in an output on its screen, only the ada. Show
+> them in your app before the user signs.
 
 The three UR codecs (sign-request, signature, account-export) run Keystone's real `ur-registry` Rust
 through the SDK's FFI, and the signing path is cross-validated against Keystone's open-source firmware
