@@ -61,19 +61,8 @@ public enum LedgerCardanoSerializer {
     /// withdrawals ARE supported (staking + governance); they're emitted from the request's
     /// device-neutral descriptions, so we don't inspect `body.certificates` here.
     static func assertInScope(_ body: TransactionBody) throws {
-        func present(_ name: String, _ isThere: Bool) throws {
-            if isThere { throw LedgerError.app("Hardware signing does not yet support \(name).") }
-        }
-        try present("minting", body.mint != nil)
-        try present("collateral", (body.collateral?.count ?? 0) > 0)
-        try present("required signers", (body.requiredSigners?.count ?? 0) > 0)
-        try present("a script data hash", body.scriptDataHash != nil)
-        try present("voting procedures", body.votingProcedures != nil)
-        try present("proposal procedures", body.proposalProcedures != nil)
-        try present("treasury operations", body.currentTreasuryAmount != nil || body.treasuryDonation != nil)
-        for output in body.outputs {
-            try present("output datums", output.datumHash != nil || output.datumOption != nil)
-            try present("reference scripts in outputs", output.script != nil)
+        if let feature = HardwareSigningScope.unsupportedFeature(in: body) {
+            throw LedgerError.app(HardwareSigningScope.message(for: feature))
         }
     }
 

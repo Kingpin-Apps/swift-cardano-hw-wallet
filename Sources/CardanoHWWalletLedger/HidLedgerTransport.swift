@@ -13,11 +13,21 @@ public final class HidLedgerTransport: LedgerTransport, @unchecked Sendable {
     public static let apduUsagePage = 0xFFA0
 
     private let device: USBHIDDevice
-    private let channel: UInt16
+    /// Changes after a failed exchange, so that a late reply to that one can be told apart.
+    private var channel: UInt16
+    private let channelLock = NSLock()
 
-    public init(channel: UInt16 = LedgerFraming.usbChannel) {
+    /// - Parameters:
+    ///   - locationID: Which attached Ledger to use, from ``USBHIDDevice/connectedDevices(vendorID:usagePage:)``.
+    ///     Needed only when more than one is attached.
+    ///   - readTimeout: How long to wait for the device, including for the user to confirm on it.
+    public init(
+        channel: UInt16 = LedgerFraming.usbChannel, locationID: Int? = nil,
+        readTimeout: Duration? = USBHIDDevice.defaultReadTimeout
+    ) {
         self.device = USBHIDDevice(
-            vendorID: Self.ledgerVendorID, usagePage: Self.apduUsagePage, reportSize: LedgerFraming.usbPacketSize
+            vendorID: Self.ledgerVendorID, usagePage: Self.apduUsagePage, reportSize: LedgerFraming.usbPacketSize,
+            locationID: locationID, readTimeout: readTimeout
         )
         self.channel = channel
     }
@@ -27,15 +37,26 @@ public final class HidLedgerTransport: LedgerTransport, @unchecked Sendable {
 
     public func exchange(_ apdu: Data) async throws -> Data {
         try device.open()
+        let response: Data
+        do {
+            response = try await roundTrip(apdu)
+        } catch {
+            // The Ledger may still answer. The answer must not be read as the next one's.
+            device.close()
+            channelLock.withLock { channel &+= 1 }
+            throw error
+        }
+        return try LedgerStatus.payload(response)
+    }
+
+    private func roundTrip(_ apdu: Data) async throws -> Data {
+        let channel = channelLock.withLock { self.channel }
         for packet in LedgerFraming.frame(message: apdu, channel: channel, packetSize: LedgerFraming.usbPacketSize) {
             try device.write(packet)
         }
-        var reassembler = LedgerFraming.Reassembler(channelIncluded: true)
+        var reassembler = LedgerFraming.Reassembler(channelIncluded: true, channel: channel)
         while true {
-            let report = try await device.read()
-            if let full = try reassembler.push(report) {
-                return try LedgerStatus.payload(full)
-            }
+            if let full = try reassembler.push(try await device.read()) { return full }
         }
     }
 }

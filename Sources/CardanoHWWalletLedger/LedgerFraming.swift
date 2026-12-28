@@ -54,12 +54,16 @@ public enum LedgerFraming {
     /// returns `nil` until the declared length is collected, then the full message.
     public struct Reassembler {
         private let channelIncluded: Bool
+        private let channel: UInt16?
         private var expectedLength: Int?
         private var buffer = Data()
         private var nextSeq: UInt16 = 0
 
-        public init(channelIncluded: Bool) {
+        /// - Parameter channel: Pass over packets of any other channel. The device answers on the channel of
+        ///   the request, so another one marks the late reply to a request that was given up.
+        public init(channelIncluded: Bool, channel: UInt16? = nil) {
             self.channelIncluded = channelIncluded
+            self.channel = channel
         }
 
         /// Consume one transport packet. Returns the full message once complete, else `nil`.
@@ -74,7 +78,10 @@ public enum LedgerFraming {
                 return packet[idx..<end]
             }
 
-            if channelIncluded { _ = try take(2) }
+            if channelIncluded {
+                let received = LedgerFraming.readUInt16(try take(2))
+                if let channel, received != channel { return nil }
+            }
             let tagByte = try take(1).first!
             guard tagByte == LedgerFraming.tag else {
                 throw LedgerError.malformedResponse("Unexpected Ledger frame tag 0x\(String(tagByte, radix: 16)).")
@@ -94,6 +101,8 @@ public enum LedgerFraming {
             let remaining = expectedLength - buffer.count
             if remaining > 0 {
                 let avail = packet.distance(from: idx, to: packet.endIndex)
+                // A frame without content would never bring the message closer to its end.
+                guard avail > 0 else { throw LedgerError.malformedResponse("Empty Ledger frame with \(remaining) bytes missing.") }
                 let chunk = try take(min(remaining, avail))
                 buffer.append(chunk)
             }
