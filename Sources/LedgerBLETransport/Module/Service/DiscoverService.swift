@@ -19,9 +19,11 @@ public enum DiscoverServiceError: LocalizedError {
     }
 }
 
-class DiscoverService: TaskOperation {
+class DiscoverService: GATTOperation {
     
     var finished: EmptyResponse?
+    
+    let deadline: TimeInterval = 15
     
     var peripheral: CBPeripheral
     
@@ -55,12 +57,13 @@ class DiscoverService: TaskOperation {
     }
     
     func complete(withError error: Error?) {
+        let callback = self.callback
+        self.callback = nil
         if let error = error {
             callback?(.failure(error))
         } else {
             callback?(.success)
         }
-        callback = nil
         finished?()
     }
 }

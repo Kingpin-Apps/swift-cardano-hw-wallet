@@ -41,6 +41,8 @@ struct BleFrameAccumulator {
         let index = UInt16(bytes[1]) << 8 | UInt16(bytes[2])
         guard index == expectedIndex else { throw FrameError.unexpectedIndex(expected: expectedIndex, got: index) }
         if first { declaredLength = Int(UInt16(bytes[3]) << 8 | UInt16(bytes[4])) }
+        // A frame without content would never bring the response closer to its end.
+        guard bytes.count > header || response.count >= declaredLength else { throw FrameError.shortFrame(bytes.count) }
         response.append(contentsOf: bytes[header...])
         expectedIndex &+= 1
         guard response.count >= declaredLength else { return nil }

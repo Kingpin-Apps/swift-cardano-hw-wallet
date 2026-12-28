@@ -9,7 +9,7 @@ import Foundation
 import CoreBluetooth
 
 /// Uniquely identifies a peripheral to the current iOS device. The UUID changes and is different on different iOS devices.
-public struct PeripheralIdentifier {
+public struct PeripheralIdentifier: Swift.Sendable {
     /// The UUID of the peripheral.
     public let uuid: UUID
     

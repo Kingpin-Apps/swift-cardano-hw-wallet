@@ -8,10 +8,8 @@
 import CoreBluetooth
 import Foundation
 
-/// A disconnection operation.
-class Disconnect: TaskOperation {
-    
-    var finished: EmptyResponse?
+/// A disconnection. It does not go through the queue: it has to work while an operation there is stuck.
+class Disconnect {
     
     /// The peripheral this operation is for.
     let peripheral: CBPeripheral
@@ -40,11 +38,5 @@ class Disconnect: TaskOperation {
     func complete(_ result: DisconnectionResult) {
         callback?(result)
         callback = nil
-        
-        /// We don't call `finished?()` on `Disconnect` because we don't want the queue to advance to the next operation, as soon as the delegate received `didDisconnect` it clears the queue up to the next `Scan` or `Connect` (if there's any)
-    }
-    
-    func fail(_ error: Error) {
-        complete(.failure(error))
     }
 }

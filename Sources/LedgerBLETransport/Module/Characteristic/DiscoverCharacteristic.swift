@@ -25,9 +25,11 @@ public enum DiscoverCharacteristicError: LocalizedError {
     }
 }
 
-class DiscoverCharacteristic: TaskOperation {
+class DiscoverCharacteristic: GATTOperation {
     
     var finished: EmptyResponse?
+    
+    let deadline: TimeInterval = 15
     
     let peripheral: CBPeripheral
     
@@ -67,12 +69,13 @@ class DiscoverCharacteristic: TaskOperation {
     }
     
     func complete(withError error: Error?) {
+        let callback = self.callback
+        self.callback = nil
         if let error = error {
             callback?(.failure(error))
         } else {
             callback?(.success)
         }
-        callback = nil
         finished?()
     }
 }

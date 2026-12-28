@@ -8,9 +8,12 @@
 import Foundation
 import CoreBluetooth
 
-class Write<T: Sendable>: TaskOperation {
+class Write<T: Sendable>: WriteOperation {
     
     var finished: EmptyResponse?
+    
+    /// CoreBluetooth ends an unanswered write after 30 seconds.
+    let deadline: TimeInterval = 30
     
     /// The peripheral this operation is for.
     let peripheral: CBPeripheral
@@ -55,33 +58,24 @@ class Write<T: Sendable>: TaskOperation {
         //print("Started write to \(characteristicIdentifier.description) on \(peripheral.identifier).")
         
         if writeType == .withoutResponse {
-            didWriteValue(toCharacteristic: characteristic)
+            complete(withError: nil)
         }
     }
     
-    func didWriteValue(toCharacteristic: CBCharacteristic) {
-        if toCharacteristic.uuid != characteristicIdentifier.uuid {
-            preconditionFailure("Expecting write to \(characteristicIdentifier.description), but actually wrote to \(toCharacteristic.uuid)")
-        }
-        
-        //print("Write to \(characteristicIdentifier.description) on \(peripheral.identifier) is successful.")
-        
-        complete(withError: nil)
-    }
-    
-    func didWriteError(_ error: Error) {
-        //print("Failed writing to \(characteristicIdentifier.description) on \(peripheral.identifier) with error: \(error.localizedDescription)")
-        
+    /// The peripheral answered a write with response.
+    func didWriteValue(for characteristic: CBUUID, error: Error?) {
+        guard writeType == .withResponse, characteristic == characteristicIdentifier.uuid else { return }
         complete(withError: error)
     }
     
     func complete(withError error: Error?) {
+        let callback = self.callback
+        self.callback = nil
         if let error = error {
             callback?(.failure(error))
         } else {
             callback?(.success)
         }
-        callback = nil
         finished?()
     }
 }

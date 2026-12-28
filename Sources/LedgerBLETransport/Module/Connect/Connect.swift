@@ -37,8 +37,10 @@ public class Connect: TaskOperation {
     
     var finished: EmptyResponse?
     
-    /// The peripheral this operation is for.
-    var peripheral: CBPeripheral! = nil
+    private let peripheralIdentifier: PeripheralIdentifier
+    
+    /// The peripheral this operation is for, once it has started.
+    private(set) var peripheral: CBPeripheral?
     
     /// The manager responsible for this operation.
     let manager: CBCentralManager
@@ -54,12 +56,16 @@ public class Connect: TaskOperation {
         self.manager = manager
         self.timeout = timeout
         self.callback = callback
-        
-        guard let cbPeripheral = manager.retrievePeripherals(withIdentifiers: [peripheralIdentifier.uuid]).first else { complete(.failure(ConnectionError.peripheralCantBeRetrievedFromCentralManager)); return }
-        self.peripheral = cbPeripheral
+        self.peripheralIdentifier = peripheralIdentifier
     }
     
     func start() {
+        // Looked up here and not in `init`, where completing could not yet advance the queue.
+        guard let peripheral = manager.retrievePeripherals(withIdentifiers: [peripheralIdentifier.uuid]).first else {
+            complete(.failure(ConnectionError.peripheralCantBeRetrievedFromCentralManager))
+            return
+        }
+        self.peripheral = peripheral
         manager.connect(peripheral)
         
         cancelTimer()
@@ -75,13 +81,33 @@ public class Connect: TaskOperation {
         }
     }
     
+    /// Whether the outcome is still open.
+    var isRunning: Bool { callback != nil }
+    
+    /// Ask for the link once more, within the same time limit.
+    func tryAgain() {
+        guard isRunning, let peripheral else { return }
+        manager.connect(peripheral)
+    }
+    
+    func cancel() {
+        guard isRunning else { return }
+        // CoreBluetooth keeps trying until told otherwise.
+        if let peripheral { manager.cancelPeripheralConnection(peripheral) }
+        complete(.failure(ConnectionError.unexpectedDisconnect))
+    }
+    
     func complete(_ result: ConnectionResult) {
+        guard isRunning else { return }
+        cancelTimer()
+        let callback = self.callback
+        self.callback = nil
         callback?(result)
-        callback = nil
         finished?()
     }
     
     func didConnectPeripheral() {
+        guard let peripheral else { return }
         complete(.success(peripheral))
     }
     
@@ -99,6 +125,8 @@ public class Connect: TaskOperation {
     }
     
     @objc private func timedOut() {
+        // CoreBluetooth keeps trying until told otherwise.
+        if let peripheral { manager.cancelPeripheralConnection(peripheral) }
         complete(.failure(ConnectionError.timedOut))
     }
 }

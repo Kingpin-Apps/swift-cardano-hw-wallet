@@ -42,6 +42,8 @@ public class Scan: TaskOperation {
     /// The timers used to estimate an expiry callback, indicating that the peripheral is potentially no longer accessible.
     private var timers = [(UUID, Timer?)]()
     
+    private var isComplete = false
+    
     deinit {
         //print("Deinited Scan")
     }
@@ -95,8 +97,6 @@ public class Scan: TaskOperation {
     }
     
     func discoveredPeripheral(cbPeripheral: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
-        clearTimeoutTimer()
-        
         let peripheralIdentifier = PeripheralIdentifier(uuid: cbPeripheral.identifier, name: cbPeripheral.name)
         
         let newDiscovery = ScanDiscovery(peripheralIdentifier: peripheralIdentifier, advertisementPacket: advertisementData, rssi: rssi.intValue)
@@ -143,6 +143,8 @@ public class Scan: TaskOperation {
     }
     
     func complete(_ discoveries: [ScanDiscovery], _ error: Error?, _ timedOut: Bool) {
+        guard !isComplete else { return }
+        isComplete = true
         stopped(discoveries, error, timedOut)
         finished?()
     }
