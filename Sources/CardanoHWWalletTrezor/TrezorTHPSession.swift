@@ -23,7 +23,12 @@ import CardanoHWKit
 ///
 /// **Device authentication.** ``deviceAuthenticated`` is `true` after Code Entry pairing, after a
 /// handshake that matched a stored credential, or when a ``DeviceKeyVerifier`` accepted the device
-/// key. A verifier makes ``open()`` fail closed before any application message on a mismatch.
+/// key. A verifier makes ``open()`` fail closed before any application message on a mismatch. A device
+/// that calls itself paired without any of these is refused: its word alone authenticates nothing.
+///
+/// **Failures.** When a message cannot be completed (a link error, a cancelled task, an undecryptable
+/// reply), the channel is dropped and the link closed. The next call opens a new channel, so a reply
+/// that arrives late is never taken for the answer to a later message.
 public actor TrezorTHPSession: TrezorTransport {
     /// Decides whether the device static key presented in handshake message 2 is acceptable.
     public struct DeviceKeyVerifier: Sendable {
@@ -53,7 +58,13 @@ public actor TrezorTHPSession: TrezorTransport {
         return try NoiseCrypto.dh(try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: scalar), staticKey)
     }
 
+    /// The largest credential accepted from a Trezor or a ``TrezorTHPCredentialStore``. Real ones are
+    /// well under 200 bytes. A stored credential is sent on every connection, so an oversized one must
+    /// not get into the store, nor stop a connection from there.
+    public static let maximumCredentialSize = 4096
+
     private let link: HardwarePacketLink
+    private let initialHostStatic: Curve25519.KeyAgreement.PrivateKey
     private var hostStatic: Curve25519.KeyAgreement.PrivateKey
     private let sessionId: UInt8
     private let deviceKeyVerifier: DeviceKeyVerifier?
@@ -101,6 +112,7 @@ public actor TrezorTHPSession: TrezorTransport {
         onButtonRequest: (@Sendable () -> Void)? = nil
     ) {
         self.link = link
+        self.initialHostStatic = hostStaticKey
         self.hostStatic = hostStaticKey
         self.sessionId = sessionId
         self.deviceKeyVerifier = deviceKeyVerifier
@@ -120,11 +132,38 @@ public actor TrezorTHPSession: TrezorTransport {
 
     public func open() async throws {
         guard !opened else { return }
-        try await link.open()
-        try await allocateChannel()
-        try await handshake()
-        try await establish()
-        opened = true
+        resetConnection()
+        do {
+            try await link.open()
+            try await allocateChannel()
+            try await handshake()
+            try await establish()
+            opened = true
+        } catch {
+            await dropConnection()
+            throw error
+        }
+    }
+
+    /// Forget everything learned about the device and the channel, so that nothing from an earlier
+    /// connection vouches for the next one.
+    private func resetConnection() {
+        opened = false
+        hostStatic = initialHostStatic
+        deviceAuthenticated = false
+        pairedThisSession = false
+        handshakeState = nil
+        deviceProperties = Data()
+        channel = 0
+        handshakeHash = Data()
+        sendCipher = nil
+        recvCipher = nil
+        hostSeq = 0
+    }
+
+    private func dropConnection() async {
+        resetConnection()
+        await link.close()
     }
 
     public func exchange(_ message: TrezorMessage) async throws -> (type: UInt16, payload: Data) {
@@ -202,6 +241,9 @@ public actor TrezorTHPSession: TrezorTransport {
         guard let trezorStatic = reader.bytes(1), trezorStatic.count == 32, let credential = reader.bytes(2) else {
             throw TrezorError.malformedResponse("THP credential response is incomplete.")
         }
+        guard credential.count <= Self.maximumCredentialSize else {
+            throw TrezorError.malformedResponse("THP credential is \(credential.count) bytes; the limit is \(Self.maximumCredentialSize).")
+        }
         await store.save(TrezorTHPCredential(
             trezorStaticPublicKey: Data(trezorStatic),
             hostStaticPrivateKey: hostStatic.rawRepresentation,
@@ -227,9 +269,18 @@ public actor TrezorTHPSession: TrezorTransport {
     }
 
     private func roundTrip(_ type: UInt16, _ payload: Data, session: UInt8) async throws -> (type: UInt16, payload: Data) {
-        guard var send = sendCipher, var recv = recvCipher else {
-            throw TrezorError.transport("THP secure channel is not established.")
+        do {
+            return try await sendAndReceive(type, payload, session: session)
+        } catch {
+            // The two sides may no longer agree on the sequence bits and nonces, and the reply may
+            // still be on its way.
+            await dropConnection()
+            throw error
         }
+    }
+
+    private func sendAndReceive(_ type: UInt16, _ payload: Data, session: UInt8) async throws -> (type: UInt16, payload: Data) {
+        guard var send = sendCipher else { throw TrezorError.transport("THP secure channel is not established.") }
         // Application layer: session_id ‖ message_type (BE) ‖ protobuf.
         var app = Data([session, UInt8(type >> 8), UInt8(type & 0xff)])
         app.append(payload)
@@ -239,6 +290,7 @@ public actor TrezorTHPSession: TrezorTransport {
         try await sendData(control: TrezorTHP.Control.encryptedTransport, payload: ciphertext)
 
         let (_, responseCiphertext) = try await readData()
+        guard var recv = recvCipher else { throw TrezorError.transport("THP secure channel was closed.") }
         let plaintext = try recv.decrypt(ciphertext: responseCiphertext)
         recvCipher = recv
 
@@ -251,16 +303,19 @@ public actor TrezorTHPSession: TrezorTransport {
 
     private func allocateChannel() async throws {
         let nonce = Data((0..<8).map { _ in UInt8.random(in: 0...255) })
-        try await writePackets(TrezorTHP.packets(
+        channel = TrezorTHP.broadcastChannel
+        try await writePackets(try TrezorTHP.packets(
             control: TrezorTHP.Control.channelAllocationRequest, channel: TrezorTHP.broadcastChannel, payload: nonce
         ))
-        let (control, _, payload) = try await readMessage()
-        guard control == TrezorTHP.Control.channelAllocationResponse, payload.count >= 10 else {
-            throw TrezorError.malformedResponse("Unexpected channel-allocation response.")
-        }
-        guard payload.prefix(8) == nonce else {
-            throw TrezorError.malformedResponse("Channel-allocation nonce mismatch.")
-        }
+        var payload: Data
+        repeat {
+            let message = try await readMessage()
+            guard message.control == TrezorTHP.Control.channelAllocationResponse, message.payload.count >= 10 else {
+                throw TrezorError.malformedResponse("Unexpected channel-allocation response.")
+            }
+            payload = message.payload
+            // Another nonce answers another request: one of ours that was given up, or another app's.
+        } while payload.prefix(8) != nonce
         let b = Array(payload)
         channel = (UInt16(b[8]) << 8) | UInt16(b[9])
         deviceProperties = Data(b[10...])
@@ -289,16 +344,12 @@ public actor TrezorTHPSession: TrezorTransport {
         // A stored credential for this Trezor lets it skip pairing; it must be presented with the
         // host static key it was issued for.
         var credential: Data?
-        if let credentialStore {
-            for stored in await credentialStore.credentials() {
-                guard (try? Self.maskedStaticKey(stored.trezorStaticPublicKey, deviceEphemeralKey: ephemeral)) == masked,
-                      let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: stored.hostStaticPrivateKey) else { continue }
-                hostStatic = key
-                noise.setLocalStatic(key)
-                credential = stored.credential
-                deviceAuthenticated = true
-                break
-            }
+        if let credentialStore,
+           let match = Self.credential(for: masked, deviceEphemeralKey: ephemeral, in: await credentialStore.credentials()) {
+            hostStatic = match.hostKey
+            noise.setLocalStatic(match.hostKey)
+            credential = match.credential
+            deviceAuthenticated = true
         }
 
         // -> s, se   payload = ThpHandshakeCompletionReqNoisePayload { host_pairing_credential }
@@ -314,7 +365,28 @@ public actor TrezorTHPSession: TrezorTransport {
         var r = receive
         let state = try r.decrypt(ciphertext: try await readData().payload)
         recvCipher = r
-        handshakeState = state.first
+        guard state.count == 1, let paired = state.first, paired <= 2 else {
+            throw TrezorError.malformedResponse("Unknown THP handshake state \(state.toHex).")
+        }
+        // The state comes from the device itself. Skip pairing only for one this host can recognize by
+        // its key: from a stored credential, or through the verifier.
+        guard paired == 0 || credential != nil || deviceKeyVerifier != nil else {
+            throw TrezorError.transport("The device says it is paired, but this host has no credential for it.")
+        }
+        handshakeState = paired
+    }
+
+    /// The stored credential issued by the device that sent `maskedStaticKey`, with the host key it was
+    /// issued for. Credentials over ``maximumCredentialSize`` are left out.
+    static func credential(
+        for maskedStaticKey: Data, deviceEphemeralKey: Data, in stored: [TrezorTHPCredential]
+    ) -> (credential: Data, hostKey: Curve25519.KeyAgreement.PrivateKey)? {
+        for candidate in stored where candidate.credential.count <= maximumCredentialSize {
+            guard (try? Self.maskedStaticKey(candidate.trezorStaticPublicKey, deviceEphemeralKey: deviceEphemeralKey)) == maskedStaticKey,
+                  let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: candidate.hostStaticPrivateKey) else { continue }
+            return (candidate.credential, key)
+        }
+        return nil
     }
 
     // MARK: - ABP data send / receive
@@ -322,7 +394,7 @@ public actor TrezorTHPSession: TrezorTransport {
     /// Send a data message (handshake or encrypted_transport) with the current sequence bit, then wait
     /// for its acknowledgement before returning.
     private func sendData(control base: UInt8, payload: Data) async throws {
-        try await writePackets(TrezorTHP.packets(control: TrezorTHP.control(base, sequence: hostSeq), channel: channel, payload: payload))
+        try await writePackets(try TrezorTHP.packets(control: TrezorTHP.control(base, sequence: hostSeq), channel: channel, payload: payload))
         while true {
             let (control, _, _) = try await readMessage()
             if control & 0xF7 == TrezorTHP.Control.ack {
@@ -337,7 +409,7 @@ public actor TrezorTHPSession: TrezorTransport {
     private func readData() async throws -> (control: UInt8, payload: Data) {
         let (control, _, payload) = try await readMessage()
         let seq = (control & 0x10) != 0 ? 1 : 0
-        try await writePackets(TrezorTHP.packets(control: TrezorTHP.ackControl(sequence: seq), channel: channel, payload: Data()))
+        try await writePackets(try TrezorTHP.packets(control: TrezorTHP.ackControl(sequence: seq), channel: channel, payload: Data()))
         return (control & 0xE7, payload)
     }
 
@@ -347,10 +419,15 @@ public actor TrezorTHPSession: TrezorTransport {
         for packet in packets { try await link.write(packet) }
     }
 
+    /// Read one message on the current channel. Packets of other channels are left out: a late reply on
+    /// a channel this session gave up, or traffic of another app.
     private func readMessage() async throws -> (control: UInt8, channel: UInt16, payload: Data) {
         var reassembler = TrezorTHP.Reassembler()
         while true {
-            if let message = try reassembler.push(try await link.read()) {
+            let packet = try await link.read()
+            let head = Array(packet.prefix(3))
+            if head.count == 3, (UInt16(head[1]) << 8 | UInt16(head[2])) != channel { continue }
+            if let message = try reassembler.push(packet) {
                 if message.control == TrezorTHP.Control.transportError {
                     throw TrezorError.thpTransportError(code: message.payload.first ?? 0)
                 }

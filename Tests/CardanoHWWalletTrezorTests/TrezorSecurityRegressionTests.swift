@@ -26,6 +26,42 @@ struct TrezorSecurityRegressionTests {
         }
     }
 
+    // MARK: - Codec v1 replies that come late
+
+    @Test("Replies to a request that was given up answer nothing after reopening")
+    func lateV1Replies() async throws {
+        func reports(_ type: UInt16, _ payload: Data = Data()) -> [Data] { TrezorProtocolV1.encode(messageType: type, payload: payload) }
+        var cancelled = ProtobufWriter()
+        cancelled.varint(1, 4)
+        let features = reports(TrezorMessageType.features)
+        let link = MockPacketLink(
+            inbound: reports(TrezorMessageType.buttonRequest) + reports(TrezorMessageType.cardanoPublicKey, Data([0x0A, 0x01, 0xEE]))
+                + reports(TrezorMessageType.failure, cancelled.data) + features + features
+                + reports(TrezorMessageType.cardanoPublicKey, Data([0x0A, 0x01, 0x11])),
+            answersInitialize: false
+        )
+        let transport = TrezorV1Transport(link: link)
+        try await transport.open()
+        // One more `Features`, from an attempt to open that was given up too.
+        let reply = try await transport.exchange(TrezorMessage(type: TrezorMessageType.cardanoGetPublicKey, payload: Data()))
+        #expect(reply.type == TrezorMessageType.cardanoPublicKey)
+        #expect(reply.payload == Data([0x0A, 0x01, 0x11]))
+        #expect(await link.closed == false)
+    }
+
+    @Test("A refused Initialize, or an endless run of other replies, closes the link")
+    func failedInitialize() async throws {
+        var dataError = ProtobufWriter()
+        dataError.varint(1, 3)
+        let refused = TrezorProtocolV1.encode(messageType: TrezorMessageType.failure, payload: dataError.data)
+        let chatter = (0..<100).flatMap { _ in TrezorProtocolV1.encode(messageType: TrezorMessageType.buttonRequest, payload: Data()) }
+        for inbound in [refused, chatter] {
+            let link = MockPacketLink(inbound: inbound, answersInitialize: false)
+            await #expect(throws: TrezorError.self) { try await TrezorV1Transport(link: link).open() }
+            #expect(await link.closed)
+        }
+    }
+
     // MARK: - Protobuf reader
 
     @Test("A length-delimited field with a 10-byte maximum length throws")
@@ -89,21 +125,6 @@ struct TrezorSecurityRegressionTests {
         let session = TrezorTHPSession(link: hostLink, deviceKeyVerifier: .init { masked, _ in masked == expected })
         try await session.open()
         #expect(await session.deviceAuthenticated)
-        #expect(await session.handshakeState == 0x01)
-        _ = try await session.exchange(TrezorMessage(type: 313, payload: Data([0x01])))
-        try await deviceRun
-    }
-
-    @Test("Without a verifier, pairing or credential the session reports the device as unauthenticated")
-    func thpDefaultUnauthenticated() async throws {
-        let hostToDevice = PacketPipe()
-        let deviceToHost = PacketPipe()
-        let hostLink = PairedPacketLink(inbound: deviceToHost, outbound: hostToDevice)
-        let deviceLink = PairedPacketLink(inbound: hostToDevice, outbound: deviceToHost)
-        async let deviceRun: Void = THPDeviceResponder(link: deviceLink, completionState: 0x01).run(channel: 0x0007)
-        let session = TrezorTHPSession(link: hostLink)
-        try await session.open()
-        #expect(await session.deviceAuthenticated == false)
         #expect(await session.handshakeState == 0x01)
         _ = try await session.exchange(TrezorMessage(type: 313, payload: Data([0x01])))
         try await deviceRun

@@ -5,8 +5,9 @@ import CardanoHWKit
 /// A ``HardwareSigner`` for Trezor devices. Speaks the Cardano protobuf dialogue over a
 /// ``TrezorTransport`` — either the legacy Codec-v1 framing (``TrezorV1Transport`` over a
 /// ``HardwarePacketLink``) or the encrypted THP v2 channel (``TrezorTHPSession``). Trezor returns each
-/// witness's public key alongside its signature, so the witness set is assembled directly from device
-/// responses — no local key derivation, no private key.
+/// witness's public key alongside its signature, so no local key derivation is needed. Each key is
+/// compared with the key hash the transaction names, and each signature is verified, before the
+/// witness set is assembled.
 public actor TrezorSignSession: HardwareSigner {
     public nonisolated let deviceKind = HardwareDeviceKind.trezor
 
@@ -47,9 +48,11 @@ public actor TrezorSignSession: HardwareSigner {
     // MARK: - Sign
 
     public func sign(_ request: HardwareSignRequest) async throws -> String {
-        try await transport.open()
+        // Settle what has to be signed before the device is touched.
+        let signers = try request.signers()
+        let witnessPaths = try signers.map { try TrezorBIP32Path.parse($0.path) }
 
-        let witnessPaths = try witnessPaths(for: request)
+        try await transport.open()
 
         // Init → ItemAck.
         let initMessage = try TrezorCardanoSerializer.initMessage(
@@ -67,17 +70,23 @@ public actor TrezorSignSession: HardwareSigner {
         }
 
         // Each witness request → WitnessResponse (carries pub_key + signature).
-        var witnesses: [VerificationKeyWitness] = []
+        var replies: [(publicKey: Data, signature: Data)] = []
         for path in witnessPaths {
             let response = try await exchange(TrezorCardanoSerializer.witnessRequestMessage(path: path))
             try expect(response.type, TrezorMessageType.cardanoTxWitnessResponse)
-            witnesses.append(try witness(fromResponse: response.payload))
+            replies.append(try witnessReply(response.payload))
         }
 
         // HostAck → BodyHash (verify it matches our body), HostAck → Finished.
         let bodyHashResponse = try await exchange(TrezorCardanoSerializer.hostAckMessage())
         try expect(bodyHashResponse.type, TrezorMessageType.cardanoTxBodyHash)
-        try verifyBodyHash(bodyHashResponse.payload, against: request.unsigned)
+        let bodyHash = try verifyBodyHash(bodyHashResponse.payload, against: request.unsigned)
+
+        // Every reply has to come from the key its input, certificate or withdrawal names. The signers'
+        // key hashes are distinct, so a witness the device repeats for another path is refused as well.
+        let witnesses = try zip(signers, replies).map { signer, reply in
+            try VerificationKeyWitness.checked(publicKey: reply.publicKey, signature: reply.signature, signer: signer, bodyHash: bodyHash)
+        }
 
         let finished = try await exchange(TrezorCardanoSerializer.hostAckMessage())
         try expect(finished.type, TrezorMessageType.cardanoSignTxFinished)
@@ -103,31 +112,8 @@ public actor TrezorSignSession: HardwareSigner {
 
     // MARK: - Internals
 
-    private func witnessPaths(for request: HardwareSignRequest) throws -> [[UInt32]] {
-        var seen = Set<String>()
-        var paths: [[UInt32]] = []
-        func add(_ pathString: String) throws {
-            if seen.insert(pathString).inserted {
-                paths.append(try TrezorBIP32Path.parse(pathString))
-            }
-        }
-        for utxo in request.spentUTxOs {
-            let address: String
-            do { address = try utxo.output.address.toBech32() }
-            catch { throw TrezorError.malformedResponse("A spent UTxO has an unencodable address: \(error)") }
-            guard let pathString = request.addressPaths[address] else {
-                throw TrezorError.malformedResponse("No derivation path for input address \(address).")
-            }
-            try add(pathString)
-        }
-        for certificate in request.certificates { try add(certificate.stakePath) }
-        for withdrawal in request.withdrawals { try add(withdrawal.stakePath) }
-        guard !paths.isEmpty else { throw TrezorError.malformedResponse("Sign request has no keys to witness.") }
-        return paths
-    }
-
-    /// Build a vkey witness from a `CardanoTxWitnessResponse` (`pub_key` field 2, `signature` field 3).
-    private func witness(fromResponse payload: Data) throws -> VerificationKeyWitness {
+    /// The `pub_key` (field 2) and `signature` (field 3) of a `CardanoTxWitnessResponse`.
+    private func witnessReply(_ payload: Data) throws -> (publicKey: Data, signature: Data) {
         let reader = try ProtobufReader(payload)
         guard let pubKey = reader.bytes(2), let signature = reader.bytes(3) else {
             throw TrezorError.malformedResponse("Witness response missing pub_key or signature.")
@@ -135,11 +121,10 @@ public actor TrezorSignSession: HardwareSigner {
         guard pubKey.count == 32, signature.count == 64 else {
             throw TrezorError.malformedResponse("Unexpected witness sizes: pub_key \(pubKey.count), signature \(signature.count).")
         }
-        let vkey = try VerificationKeyType(from: .bytes(pubKey))
-        return VerificationKeyWitness(vkey: vkey, signature: signature)
+        return (Data(pubKey), Data(signature))
     }
 
-    private func verifyBodyHash(_ payload: Data, against unsigned: Transaction) throws {
+    private func verifyBodyHash(_ payload: Data, against unsigned: Transaction) throws -> Data {
         let reader = try ProtobufReader(payload)
         guard let deviceHash = reader.bytes(1) else {
             throw TrezorError.malformedResponse("CardanoTxBodyHash missing tx_hash.")
@@ -150,6 +135,7 @@ public actor TrezorSignSession: HardwareSigner {
                 "Device tx hash \(deviceHash.toHex) ≠ expected \(expected.toHex) — serialization mismatch (check tagCborSets)."
             )
         }
+        return expected
     }
 }
 

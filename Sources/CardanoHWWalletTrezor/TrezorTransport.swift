@@ -31,9 +31,23 @@ public final class TrezorV1Transport: TrezorTransport {
         try await link.open()
         var initialize = ProtobufWriter()
         initialize.bool(3, true)   // derive_cardano
-        let response = try await exchange(TrezorMessage(type: TrezorMessageType.initialize, payload: initialize.data))
-        guard response.type == TrezorMessageType.features else {
-            throw TrezorError.unexpectedMessage(type: response.type)
+        let message = TrezorMessage(type: TrezorMessageType.initialize, payload: initialize.data)
+        do {
+            try await send(message)
+            // Codec v1 replies carry no number. What arrives before the `Features` answers something that
+            // was given up earlier, such as a request the user confirmed or declined after all.
+            for _ in 0..<Self.maximumStaleReplies {
+                let (type, payload) = try await receive()
+                if type == TrezorMessageType.features { return }
+                if type == TrezorMessageType.failure {
+                    let failure = try TrezorError.fromFailurePayload(payload)
+                    guard case .failure(code: Self.actionCancelled, _) = failure else { throw failure }
+                }
+            }
+            throw TrezorError.malformedResponse("The Trezor did not answer Initialize.")
+        } catch {
+            await link.close()
+            throw error
         }
     }
 
@@ -50,9 +64,34 @@ public final class TrezorV1Transport: TrezorTransport {
     }
 
     private func call(_ message: TrezorMessage) async throws -> (type: UInt16, payload: Data) {
+        do {
+            try await send(message)
+            // Only ``open()`` asks for `Features`; one that comes here is left from an earlier attempt.
+            for _ in 0..<Self.maximumStaleReplies {
+                let reply = try await receive()
+                if reply.type != TrezorMessageType.features || message.type == TrezorMessageType.initialize { return reply }
+            }
+            throw TrezorError.malformedResponse("The Trezor did not answer the request.")
+        } catch {
+            // The Trezor may still answer. Close the link, so that the answer is not read as the next
+            // one's. ``open()`` starts over with a fresh `Initialize`.
+            await link.close()
+            throw error
+        }
+    }
+
+    /// How many replies to earlier requests are passed over.
+    private static let maximumStaleReplies = 16
+    /// `FailureType.Failure_ActionCancelled`: how the Trezor ends a request it was still showing.
+    private static let actionCancelled = 4
+
+    private func send(_ message: TrezorMessage) async throws {
         for report in TrezorProtocolV1.encode(messageType: message.type, payload: message.payload) {
             try await link.write(report)
         }
+    }
+
+    private func receive() async throws -> (type: UInt16, payload: Data) {
         var decoder = TrezorProtocolV1.Decoder()
         while true {
             let report = try await link.read()
