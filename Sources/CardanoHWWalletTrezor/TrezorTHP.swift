@@ -8,6 +8,8 @@ import Foundation
 public enum TrezorTHP {
     public static let reportSize = 64
     public static let broadcastChannel: UInt16 = 0xFFFF
+    /// The most payload bytes one THP message can carry: its 16-bit length also covers the CRC-32.
+    public static let maximumPayloadSize = Int(UInt16.max) - 4
 
     /// Control-byte patterns (see the spec's transport-packet table). Handshake/transport variants
     /// carry the ABP sequence bit; use ``control(_:sequence:)`` to set it.
@@ -39,8 +41,11 @@ public enum TrezorTHP {
     /// Split a full transport payload into 64-byte packets: an initiation packet
     /// (`control ‖ cid ‖ length ‖ …`) plus continuation packets, with a CRC-32 appended over
     /// `header ‖ payload`. Packets are zero-padded to `reportSize`.
-    public static func packets(control: UInt8, channel: UInt16, payload: Data) -> [Data] {
-        let length = UInt16(payload.count + 4)   // payload + CRC-32
+    /// - Throws: ``TrezorError/transport(_:)`` when the payload is over ``maximumPayloadSize``.
+    public static func packets(control: UInt8, channel: UInt16, payload: Data) throws -> [Data] {
+        guard let length = UInt16(exactly: payload.count + 4) else {   // payload + CRC-32
+            throw TrezorError.transport("THP payload is \(payload.count) bytes; the limit is \(maximumPayloadSize).")
+        }
         var header = Data([control])
         header.append(contentsOf: beUInt16(channel))
         header.append(contentsOf: beUInt16(length))
@@ -91,7 +96,8 @@ public enum TrezorTHP {
 
             if ctrl & 0x80 == 0x80 {
                 // Continuation packet: 0x80 + cid(2) + body.
-                guard expectedLength != nil, bytes.count >= 3 else {
+                // One without a body would never bring the message closer to its end.
+                guard expectedLength != nil, bytes.count > 3 else {
                     throw TrezorError.malformedResponse("unexpected THP continuation packet")
                 }
                 body.append(contentsOf: bytes[3...])

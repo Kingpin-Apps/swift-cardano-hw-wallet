@@ -10,6 +10,8 @@ public enum HardwareWalletError: Error, Sendable, Equatable {
     case invalidRequest(String)
     /// The device derived a different address than the one computed from the imported account key.
     case addressMismatch(expected: String, device: String)
+    /// The device answered with a key the transaction does not need, or a signature that does not verify.
+    case invalidWitness(String)
 }
 
 /// A device-neutral account import product: the account-level extended public key exported by a

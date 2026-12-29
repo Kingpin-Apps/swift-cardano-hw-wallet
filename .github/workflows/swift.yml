@@ -9,21 +9,63 @@ on:
   pull_request:
     branches: [ "main" ]
 
+# Nothing here writes to the repository.
+permissions:
+  contents: read
+
 jobs:
 
   macos:
     name: Test on macOS
     runs-on: macos-latest
     steps:
-    - uses: maxim-lobanov/setup-xcode@v1
+    # Actions are pinned to a commit: a tag can be moved to other code.
+    - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
       with:
         xcode-version: latest-stable
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
     - name: Build
       run: swift build -v
     - name: Build and test
       run: swift test -v --parallel --enable-test-discovery
       # Live emulator suites are gated on TREZOR_EMULATOR / LEDGER_EMULATOR and skipped here.
+
+  # The Keystone SDK has no macOS slice, so most Keystone tests compile to nothing in the job above.
+  ios:
+    name: Test on iOS Simulator
+    runs-on: macos-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash   # with pipefail
+    steps:
+    - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
+      with:
+        xcode-version: latest-stable
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+    - name: Choose a simulator
+      # The device names change with the runner image: take an iPhone of the newest iOS there is.
+      run: |
+        id=$(xcrun simctl list devices available --json | jq -er '
+          [.devices | to_entries[]
+            | (.key | capture("SimRuntime\\.iOS-(?<v>[0-9]+(-[0-9]+)*)$").v | split("-") | map(tonumber)) as $version
+            | .value[] | select(.name | startswith("iPhone")) | {version: $version, name, udid}]
+          | sort_by(.version) | last | .udid')
+        echo "SIMULATOR=$id" >> "$GITHUB_ENV"
+    - name: Build
+      # Nobody is there to answer Xcode's prompt to trust the packages' plugins and macros.
+      run: |
+        xcodebuild build-for-testing -scheme swift-cardano-hw-wallet-Package \
+          -destination "id=$SIMULATOR" -derivedDataPath .build/ios \
+          -skipPackagePluginValidation -skipMacroValidation
+    - name: Test
+      run: |
+        xcodebuild test-without-building -scheme swift-cardano-hw-wallet-Package \
+          -destination "id=$SIMULATOR" -derivedDataPath .build/ios -parallel-testing-enabled NO
 
   # Linux is not supported: the Keystone transport ships an iOS-only XCFramework
   # (URRegistryFFI) and the Ledger BLE transport targets iOS/macOS only.

@@ -147,6 +147,48 @@ struct TrezorProtocolTests {
         #expect(outboundTypes == [0, 320, 321, 322, 315, 317, 317])
     }
 
+    @Test("Witnesses from another key, repeated, or with a bad signature are refused")
+    func refusedWitnesses() async throws {
+        let (engine, root) = try wallet()
+        let utxos = try [0, 1].map { index in
+            UTxO(
+                input: TransactionInput(transactionId: TransactionId(payload: Data(repeating: 0x77, count: 32)), index: index),
+                output: TransactionOutput(address: try Address.fromBech32(engine.address(role: 0, index: UInt32(index))), amount: Value(coin: 5_000_000))
+            )
+        }
+        let body = TransactionBody(inputs: .list(utxos.map(\.input)), outputs: [utxos[0].output], fee: 180_000)
+        let tx = Transaction(transactionBody: body, transactionWitnessSet: TransactionWitnessSet())
+        let bodyHash = try body.hash()
+        let request = HardwareSignRequest(
+            requestId: "two", unsigned: tx, spentUTxOs: utxos, addressPaths: try engine.deriveAddressTable(gapLimit: 2),
+            masterFingerprint: Data(count: 4), origin: "t"
+        )
+        func reply(_ index: Int) throws -> (key: Data, signature: Data) {
+            let leaf = try root.derive(fromPath: "\(accountPath)/0/\(index)")
+            let key = try BIP32ED25519PrivateKey(privateKey: Data(leaf.xPrivateKey), chainCode: Data(leaf.chainCode))
+            return (Data(leaf.publicKey), try key.sign(message: bodyHash))
+        }
+        func sign(_ replies: [(key: Data, signature: Data)]) async throws -> String {
+            var inbound: [Data] = []
+            func queue(_ type: UInt16, _ payload: Data) { inbound += TrezorProtocolV1.encode(messageType: type, payload: payload) }
+            for _ in 0..<4 { queue(TrezorMessageType.cardanoTxItemAck, Data()) }   // init, two inputs, output
+            for reply in replies {
+                var w = ProtobufWriter(); w.varint(1, 1); w.bytes(2, reply.key); w.bytes(3, reply.signature)
+                queue(TrezorMessageType.cardanoTxWitnessResponse, w.data)
+            }
+            var hash = ProtobufWriter(); hash.bytes(1, bodyHash)
+            queue(TrezorMessageType.cardanoTxBodyHash, hash.data)
+            queue(TrezorMessageType.cardanoSignTxFinished, Data())
+            return try await TrezorSignSession(link: MockPacketLink(inbound: inbound), network: .preprod).sign(request)
+        }
+        let (first, second, stranger) = (try reply(0), try reply(1), try reply(7))
+        #expect(try TransactionWitnessSet.fromCBORHex(try await sign([first, second])).vkeyWitnesses?.count == 2)
+        await #expect(throws: HardwareWalletError.self) { _ = try await sign([first, stranger]) }
+        await #expect(throws: HardwareWalletError.self) { _ = try await sign([first, first]) }
+        await #expect(throws: HardwareWalletError.self) { _ = try await sign([first, (second.key, first.signature)]) }
+        await #expect(throws: HardwareWalletError.self) { _ = try await sign([first, (second.key, Data(count: 64))]) }
+    }
+
     @Test("A device Failure is surfaced as a TrezorError")
     func failureSurfaced() async throws {
         let (engine, _) = try wallet()
@@ -177,7 +219,12 @@ struct TrezorProtocolTests {
     func voteDelegationSign() async throws {
         let (engine, root) = try wallet()
         let spendAddr = try engine.address(role: 0, index: 0)
-        let tx = try Self.simpleTx(spendAddress: spendAddr, txidByte: 0x66, fee: 180_000, ttl: nil)
+        let credential = StakeCredential(credential: .verificationKeyHash(try engine.stakeVerificationKey(index: 0).hash()))
+        let plain = try Self.simpleTx(spendAddress: spendAddr, txidByte: 0x66, fee: 180_000, ttl: nil)
+        var body = plain.transactionBody
+        let drep = DRep(credential: .verificationKeyHash(VerificationKeyHash(payload: Data(repeating: 0xCD, count: 28))))
+        body.certificates = .list([.voteDelegate(try VoteDelegate(stakeCredential: credential, drep: drep))])
+        let tx = Transaction(transactionBody: body, transactionWitnessSet: TransactionWitnessSet())
         let bodyHash = try tx.transactionBody.hash()
 
         let stakePath = "\(accountPath)/2/0"

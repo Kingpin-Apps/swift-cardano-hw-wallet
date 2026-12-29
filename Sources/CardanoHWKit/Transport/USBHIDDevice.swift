@@ -25,10 +25,16 @@ public final class USBHIDDevice: @unchecked Sendable {
     private var readerStopped: DispatchSemaphore?
     private let locationID: Int?
 
+    /// Held for the whole of ``open()`` and ``close()``, so that neither meets the other half done.
+    private let lifecycle = NSLock()
+    /// Guards the stored handles.
     private let lock = NSLock()
-    private var queued: [Data] = []
-    private var waiters: [CheckedContinuation<Data, Error>] = []
-    private var failure: Error?
+    private let reports = HIDReportQueue()
+    private let readTimeout: Duration?
+
+    /// How long ``read()`` waits by default. It has to outlast a user who studies a transaction on the
+    /// device's screen, because the device sends nothing until they decide.
+    public static let defaultReadTimeout: Duration = .seconds(600)
 
     /// - Parameters:
     ///   - vendorID: The USB vendor id to match.
@@ -39,11 +45,16 @@ public final class USBHIDDevice: @unchecked Sendable {
     ///   - reportSize: The size of one HID report.
     ///   - locationID: The `kIOHIDLocationIDKey` of the device to open, from ``connectedDevices(vendorID:usagePage:)``.
     ///     When `nil` and more than one device matches, ``open()`` throws rather than guessing.
-    public init(vendorID: Int, usagePage: Int? = nil, reportSize: Int = 64, locationID: Int? = nil) {
+    ///   - readTimeout: How long ``read()`` waits for a report before it throws, or `nil` for no limit.
+    public init(
+        vendorID: Int, usagePage: Int? = nil, reportSize: Int = 64, locationID: Int? = nil,
+        readTimeout: Duration? = USBHIDDevice.defaultReadTimeout
+    ) {
         self.vendorID = vendorID
         self.usagePage = usagePage
         self.reportSize = reportSize
         self.locationID = locationID
+        self.readTimeout = readTimeout
     }
 
     /// A matching HID device the app can show the user before opening it.
@@ -54,7 +65,8 @@ public final class USBHIDDevice: @unchecked Sendable {
     }
 
     /// Lists the currently attached devices matching `vendorID` (and `usagePage`), so the app can let
-    /// the user pick one and pass its `locationID` to ``init(vendorID:usagePage:reportSize:locationID:)``.
+    /// the user pick one and pass its `locationID` to
+    /// ``init(vendorID:usagePage:reportSize:locationID:readTimeout:)``.
     public static func connectedDevices(vendorID: Int, usagePage: Int? = nil) -> [DeviceInfo] {
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         IOHIDManagerSetDeviceMatching(manager, matching(vendorID: vendorID, usagePage: usagePage))
@@ -81,7 +93,11 @@ public final class USBHIDDevice: @unchecked Sendable {
 
     // MARK: - Lifecycle
 
+    /// Open the device and start reading. Does nothing when it is open already; a device that was
+    /// unplugged in the meantime is looked for again.
     public func open() throws {
+        lifecycle.lock(); defer { lifecycle.unlock() }
+        if reports.hasFailed { closeLocked() }
         lock.lock(); defer { lock.unlock() }
         guard device == nil else { return }
 
@@ -108,12 +124,12 @@ public final class USBHIDDevice: @unchecked Sendable {
         let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: reportSize)
         let context = Unmanaged.passUnretained(self).toOpaque()
         IOHIDDeviceRegisterInputReportCallback(first, buffer, reportSize, USBHIDDevice.inputCallback, context)
+        IOHIDDeviceRegisterRemovalCallback(first, USBHIDDevice.removalCallback, context)
 
         self.manager = manager
         self.device = first
         self.inputBuffer = buffer
-        self.failure = nil
-        queued.removeAll()
+        reports.restart()
         startReaderThread(device: first, buffer: buffer)
     }
 
@@ -121,14 +137,17 @@ public final class USBHIDDevice: @unchecked Sendable {
     /// after the reader thread has stopped its run loop and unregistered the input callback, so IOKit
     /// can no longer write into it.
     public func close() {
+        lifecycle.lock(); defer { lifecycle.unlock() }
+        closeLocked()
+    }
+
+    private func closeLocked() {
+        reports.fail(HardwareWalletError.derivationFailed("USB device is not open."))
         lock.lock()
         let dev = device; let mgr = manager; let buf = inputBuffer; let rl = runLoop
         let stopped = readerStopped; let thread = readerThread
         device = nil; manager = nil; inputBuffer = nil; runLoop = nil
         readerStopped = nil; readerThread = nil; readerReady = nil
-        for waiter in waiters { waiter.resume(throwing: HardwareWalletError.derivationFailed("USB device closed.")) }
-        waiters.removeAll()
-        queued.removeAll()
         lock.unlock()
 
         if let rl {
@@ -158,18 +177,14 @@ public final class USBHIDDevice: @unchecked Sendable {
         }
     }
 
-    /// Await one input report.
+    /// Await one input report. Throws when the task is cancelled, the device is unplugged or closed, or
+    /// nothing arrives within the read timeout.
+    ///
+    /// After an error the device may still answer the request that was given up. Close the device before
+    /// the next request, so that the late answer is not taken for the new one.
     public func read() async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            lock.lock(); defer { lock.unlock() }
-            if let failure { continuation.resume(throwing: failure); return }
-            guard device != nil else {
-                continuation.resume(throwing: HardwareWalletError.derivationFailed("USB device is not open."))
-                return
-            }
-            if !queued.isEmpty { continuation.resume(returning: queued.removeFirst()); return }
-            waiters.append(continuation)
-        }
+        guard lock.withLock({ device != nil }) else { throw HardwareWalletError.derivationFailed("USB device is not open.") }
+        return try await reports.next(timeout: readTimeout)
     }
 
     // MARK: - Internals
@@ -180,6 +195,7 @@ public final class USBHIDDevice: @unchecked Sendable {
         let ready = DispatchSemaphore(value: 0)
         let stopped = DispatchSemaphore(value: 0)
         let reportSize = self.reportSize
+        nonisolated(unsafe) let context = Unmanaged.passUnretained(self).toOpaque()
         let thread = Thread { [self] in
             let loop: CFRunLoop = CFRunLoopGetCurrent()!
             self.lock.lock(); self.runLoop = loop; self.lock.unlock()
@@ -187,8 +203,10 @@ public final class USBHIDDevice: @unchecked Sendable {
             ready.signal()
             CFRunLoopRun()
             // The run loop has stopped: no more callbacks can be dispatched on this thread. Detach the
-            // callback and the run loop before close() frees the buffer.
-            IOHIDDeviceRegisterInputReportCallback(device, buffer, reportSize, nil, nil)
+            // callbacks and the run loop before close() frees the buffer. IOKit finds the input callback
+            // to remove by its context.
+            IOHIDDeviceRegisterInputReportCallback(device, buffer, reportSize, nil, context)
+            IOHIDDeviceRegisterRemovalCallback(device, nil, context)
             IOHIDDeviceUnscheduleFromRunLoop(device, loop, CFRunLoopMode.defaultMode.rawValue)
             stopped.signal()
         }
@@ -203,19 +221,16 @@ public final class USBHIDDevice: @unchecked Sendable {
         lock.lock()
     }
 
-    fileprivate func deliver(_ report: Data) {
-        lock.lock(); defer { lock.unlock() }
-        if !waiters.isEmpty {
-            waiters.removeFirst().resume(returning: report)
-        } else {
-            queued.append(report)
-        }
-    }
-
     private static let inputCallback: IOHIDReportCallback = { context, _, _, _, _, report, reportLength in
         guard let context else { return }
         let device = Unmanaged<USBHIDDevice>.fromOpaque(context).takeUnretainedValue()
-        device.deliver(Data(bytes: report, count: reportLength))
+        device.reports.deliver(Data(bytes: report, count: min(max(0, reportLength), device.reportSize)))
+    }
+
+    private static let removalCallback: IOHIDCallback = { context, _, _ in
+        guard let context else { return }
+        let device = Unmanaged<USBHIDDevice>.fromOpaque(context).takeUnretainedValue()
+        device.reports.fail(HardwareWalletError.derivationFailed("The USB device was unplugged."))
     }
 }
 #endif

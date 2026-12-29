@@ -17,9 +17,17 @@ public final class TrezorHIDPacketLink: HardwarePacketLink, @unchecked Sendable 
 
     private let device: USBHIDDevice
 
-    public init(vendorID: Int = TrezorHIDPacketLink.trezorVendorID) {
+    /// - Parameters:
+    ///   - locationID: Which attached Trezor to use, from ``USBHIDDevice/connectedDevices(vendorID:usagePage:)``.
+    ///     Needed only when more than one is attached.
+    ///   - readTimeout: How long to wait for the device, including for the user to confirm on it.
+    public init(
+        vendorID: Int = TrezorHIDPacketLink.trezorVendorID, locationID: Int? = nil,
+        readTimeout: Duration? = USBHIDDevice.defaultReadTimeout
+    ) {
         self.device = USBHIDDevice(
-            vendorID: vendorID, usagePage: Self.wireUsagePage, reportSize: TrezorProtocolV1.reportSize
+            vendorID: vendorID, usagePage: Self.wireUsagePage, reportSize: TrezorProtocolV1.reportSize,
+            locationID: locationID, readTimeout: readTimeout
         )
     }
 

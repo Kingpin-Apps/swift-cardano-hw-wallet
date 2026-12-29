@@ -43,7 +43,17 @@ public actor LedgerSignSession: HardwareSigner {
             throw LedgerError.app("LedgerSignSession.sign requires an account derivation (build the session with the imported account).")
         }
 
-        let witnessPaths = try witnessPaths(for: request)
+        // Find each witness key before the device is asked for anything, so a request that names the
+        // wrong path fails before the user has to confirm it.
+        let signers = try request.signers()
+        let witnessPaths = try signers.map { try LedgerBIP32Path($0.path) }
+        let publicKeys = try zip(signers, witnessPaths).map { signer, path in
+            let key = try witnessPublicKey(for: path, derivation: derivation)
+            guard try PaymentVerificationKey(payload: key, type: nil, description: nil).hash().payload == signer.keyHash else {
+                throw HardwareWalletError.invalidRequest("Path \(signer.path) does not lead to the key the transaction needs.")
+            }
+            return key
+        }
         let apdus = try LedgerCardanoSerializer.signTxAPDUs(
             request.unsigned, witnessPaths: witnessPaths, network: network, options: options,
             certificates: request.certificates, withdrawals: request.withdrawals
@@ -60,72 +70,27 @@ public actor LedgerSignSession: HardwareSigner {
 
         // Integrity guard: the device's tx hash must equal our body hash, else its reconstructed CBOR
         // (and thus the signature) is over a different transaction — most likely a `tagCborSets`
-        // mismatch. Fail loudly rather than submit an invalid witness.
-        if deviceTxHash.count == LedgerAPDU.txHashLength {
-            let expected = try request.unsigned.transactionBody.hash()
-            guard deviceTxHash == expected else {
-                throw LedgerError.app(
-                    "Device tx hash \(deviceTxHash.toHex) ≠ expected \(expected.toHex) — transaction serialization mismatch (check LedgerSigningOptions.tagCborSets)."
-                )
-            }
+        // mismatch. Fail loudly rather than submit an invalid witness. A reply of any other length is
+        // refused too: it proves nothing about what the device signed.
+        guard deviceTxHash.count == LedgerAPDU.txHashLength else {
+            throw LedgerError.malformedResponse("Device tx hash was \(deviceTxHash.count) bytes, expected \(LedgerAPDU.txHashLength).")
+        }
+        let bodyHash = try request.unsigned.transactionBody.hash()
+        guard deviceTxHash == bodyHash else {
+            throw LedgerError.app(
+                "Device tx hash \(deviceTxHash.toHex) ≠ expected \(bodyHash.toHex) — transaction serialization mismatch (check LedgerSigningOptions.tagCborSets)."
+            )
         }
 
-        var signatures: [Data] = []
-        for index in streamCount..<apdus.count {
-            let signature = try await transport.exchange(apdus[index])
+        var witnesses: [VerificationKeyWitness] = []
+        for (offset, signer) in signers.enumerated() {
+            let signature = try await transport.exchange(apdus[streamCount + offset])
             guard signature.count == LedgerAPDU.signatureLength else {
                 throw LedgerError.malformedResponse("Witness signature was \(signature.count) bytes, expected \(LedgerAPDU.signatureLength).")
             }
-            signatures.append(signature)
+            witnesses.append(try .checked(publicKey: publicKeys[offset], signature: signature, signer: signer, bodyHash: bodyHash))
         }
 
-        return try assembleWitnessSet(paths: witnessPaths, signatures: signatures, derivation: derivation)
-    }
-
-    // MARK: - Internals
-
-    /// Unique witness paths (in order): the payment paths for spent UTxOs, then the stake paths any
-    /// certificate / withdrawal is signed by — one witness per distinct key.
-    private func witnessPaths(for request: HardwareSignRequest) throws -> [LedgerBIP32Path] {
-        var seen = Set<String>()
-        var paths: [LedgerBIP32Path] = []
-        func add(_ pathString: String) throws {
-            if seen.insert(pathString).inserted {
-                paths.append(try LedgerBIP32Path(pathString))
-            }
-        }
-        for utxo in request.spentUTxOs {
-            let address: String
-            do { address = try utxo.output.address.toBech32() }
-            catch { throw LedgerError.app("A spent UTxO has an unencodable address: \(error)") }
-            guard let pathString = request.addressPaths[address] else {
-                throw LedgerError.app("No derivation path for input address \(address).")
-            }
-            try add(pathString)
-        }
-        for certificate in request.certificates { try add(certificate.stakePath) }
-        for withdrawal in request.withdrawals { try add(withdrawal.stakePath) }
-        guard !paths.isEmpty else {
-            throw LedgerError.app("Sign request has no keys to witness.")
-        }
-        return paths
-    }
-
-    /// Pair each device signature with the locally derived public key at its path → a witness set.
-    private func assembleWitnessSet(
-        paths: [LedgerBIP32Path],
-        signatures: [Data],
-        derivation: PublicHDDerivation
-    ) throws -> String {
-        guard paths.count == signatures.count else {
-            throw LedgerError.malformedResponse("Got \(signatures.count) signatures for \(paths.count) witness paths.")
-        }
-        var witnesses: [VerificationKeyWitness] = []
-        for (path, signature) in zip(paths, signatures) {
-            let publicKey = try witnessPublicKey(for: path, derivation: derivation)
-            let vkey = try VerificationKeyType(from: .bytes(publicKey))
-            witnesses.append(VerificationKeyWitness(vkey: vkey, signature: signature))
-        }
         let set = TransactionWitnessSet(vkeyWitnesses: .nonEmptyOrderedSet(NonEmptyOrderedSet(witnesses)))
         do {
             return try set.toCBORHex()
@@ -133,6 +98,8 @@ public actor LedgerSignSession: HardwareSigner {
             throw LedgerError.malformedResponse("Could not encode the assembled witness set: \(error)")
         }
     }
+
+    // MARK: - Internals
 
     /// The 32-byte public key at a witness path, derived from the account xpub (role 2 = stake key).
     private func witnessPublicKey(for path: LedgerBIP32Path, derivation: PublicHDDerivation) throws -> Data {

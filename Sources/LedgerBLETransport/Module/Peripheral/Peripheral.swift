@@ -13,8 +13,6 @@ public class Peripheral: NSObject {
     private(set) weak var delegate: PeripheralDelegate!
     let cbPeripheral: CBPeripheral
     
-    private var listeners: [CharacteristicIdentifier: (ReadResult<Data?>) -> Void?] = [:]
-    
     init(delegate: PeripheralDelegate, cbPeripheral: CBPeripheral) {
         self.delegate = delegate
         self.cbPeripheral = cbPeripheral
@@ -70,7 +68,7 @@ public class Peripheral: NSObject {
             }
         }
         
-        delegate.requestStartOperation(discoverService)
+        delegate.requestStartOperation(discoverService, on: self)
     }
     
     private func discoverCharacteristic(_ characteristicIdentifier: CharacteristicIdentifier, callback: @escaping (DiscoveryResult) -> Void) {
@@ -83,39 +81,8 @@ public class Peripheral: NSObject {
                 return
             }
         }
-        self.delegate.requestStartOperation(discoverCharacteristic)
+        self.delegate.requestStartOperation(discoverCharacteristic, on: self)
     }
-    
-    public func isListening(to characteristicIdentifier: CharacteristicIdentifier) -> Bool {
-        return listeners.keys.contains(characteristicIdentifier)
-    }
-    
-    public func listen<R: Receivable>(
-        to characteristicIdentifier: CharacteristicIdentifier,
-        completion: @escaping (ReadResult<R>) -> Void) {
-            
-            //print("Requesting listen on \(characteristicIdentifier.description)...")
-            
-            Task() {
-                do {
-                    try await prepareForCharacteristic(characteristicIdentifier)
-                    
-                    let listenOperation = Listen(characteristicIdentifier: characteristicIdentifier, peripheral: cbPeripheral, value: true) { [weak self] result in
-                        guard let self = self else { completion(.failure(BleModuleError.selfIsNil)); return }
-                        
-                        switch result {
-                        case .success:
-                            self.listeners[characteristicIdentifier] = ({ dataResult in
-                                completion(ReadResult<R>(dataResult: dataResult))
-                            })
-                        case .failure(let error):
-                            completion(.failure(error))
-                        }
-                    }
-                    delegate.requestStartOperation(listenOperation)
-                }
-            }
-        }
 }
 
 extension Peripheral: CBPeripheralDelegate {
@@ -129,7 +96,11 @@ extension Peripheral: CBPeripheralDelegate {
     }
     
     public func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        delegate.didUpdateCharacteristicNotificationState(error: error)
+        delegate.didUpdateNotificationState(for: characteristic, error: error)
+    }
+    
+    public func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        delegate.didWriteValue(for: characteristic, error: error)
     }
     
     public func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {

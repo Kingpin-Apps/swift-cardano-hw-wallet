@@ -2,7 +2,6 @@
 #if canImport(KeystoneSDK)
 import Foundation
 import CardanoHWKit
-import KeystoneSDK
 import URKit
 
 /// The Keystone air-gapped signing session: presents the sign request as animated-QR frames and
@@ -13,9 +12,9 @@ public final class KeystoneQRSession: HardwareSignSession {
     public nonisolated let deviceKind: HardwareDeviceKind = .keystone
 
     private let encoder: UREncoder
-    private let sdk = KeystoneSDK()          // owns the multi-part URDecoder for the inbound response
+    private let decoder = KeystoneURDecoder()     // joins the multi-part inbound response
     private let expectedRequestId: String
-    private(set) public var progress: Int = 0
+    public var progress: Int { decoder.progress }
 
     /// The number of fountain frames in the outbound sign request (informational; the encoder cycles
     /// indefinitely for animated display).
@@ -34,23 +33,25 @@ public final class KeystoneQRSession: HardwareSignSession {
     /// Feed a scanned response frame. Returns `.needMore` until the multipart signature UR is whole,
     /// then `.complete` with the witness-set CBOR hex ready for ``WitnessMerge``.
     public func ingest(scanned: String) throws -> SignIngestResult {
-        let result: DecodeResult
+        let ur: UR?
         do {
-            try KeystoneQRFrameGuard.validate(scanned)
-            result = try sdk.decodeQR(qrCode: scanned)
+            ur = try decoder.receive(scanned)
         } catch {
             throw HardwareWalletError.witnessDecodeFailed("Could not decode the scanned QR frame: \(error)")
         }
-        progress = result.progress
-        guard let ur = result.ur else { return .needMore }
-        let witnessSetHex = try KeystoneSignatureCodec.witnessSetHex(from: ur, expectedRequestId: expectedRequestId)
-        return .complete(witnessSetHex: witnessSetHex)
+        guard let ur else { return .needMore }
+        do {
+            return .complete(witnessSetHex: try KeystoneSignatureCodec.witnessSetHex(from: ur, expectedRequestId: expectedRequestId))
+        } catch {
+            // The wrong QR, read in full. Start over, so that the right one can still be scanned.
+            decoder.reset()
+            throw error
+        }
     }
 
     /// Discard any partially-scanned response (e.g. the user restarts the scan).
     public func resetScan() {
-        sdk.resetQRDecoder()
-        progress = 0
+        decoder.reset()
     }
 }
 #endif

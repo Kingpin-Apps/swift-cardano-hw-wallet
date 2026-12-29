@@ -209,7 +209,12 @@ struct LedgerProtocolTests {
     func delegationSign() async throws {
         let (engine, root) = try wallet()
         let spendAddr = try engine.address(role: 0, index: 0)
-        let tx = try Self.simpleTx(spendAddress: spendAddr, txidByte: 0x55, fee: 180_000, ttl: nil)
+        let poolHash = PoolKeyHash(payload: Data(repeating: 0xAB, count: 28))
+        let credential = StakeCredential(credential: .verificationKeyHash(try engine.stakeVerificationKey(index: 0).hash()))
+        let plain = try Self.simpleTx(spendAddress: spendAddr, txidByte: 0x55, fee: 180_000, ttl: nil)
+        var body = plain.transactionBody
+        body.certificates = .list([.stakeDelegation(try StakeDelegation(stakeCredential: credential, poolKeyHash: poolHash))])
+        let tx = Transaction(transactionBody: body, transactionWitnessSet: TransactionWitnessSet())
         let bodyHash = try tx.transactionBody.hash()
 
         let stakePath = "\(accountPath)/2/0"

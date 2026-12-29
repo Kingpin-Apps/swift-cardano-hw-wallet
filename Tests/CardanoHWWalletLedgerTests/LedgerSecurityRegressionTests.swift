@@ -55,6 +55,55 @@ struct LedgerSecurityRegressionTests {
         }
     }
 
+    // MARK: - Device replies while signing (2026-12-28 audit)
+
+    /// Signs a one-input transaction against scripted `hash` and `signature` replies, which default to
+    /// the ones a real device would give.
+    private func sign(hash: Data? = nil, signature: Data? = nil, path: String = "0/0") async throws -> String {
+        let (derivation, _) = try engine()
+        let address = try derivation.address(role: 0, index: 0)
+        let input = TransactionInput(transactionId: TransactionId(payload: Data(repeating: 0x22, count: 32)), index: 0)
+        let output = TransactionOutput(address: try Address.fromBech32(address), amount: Value(coin: 2_000_000))
+        let tx = Transaction(
+            transactionBody: TransactionBody(inputs: .list([input]), outputs: [output], fee: 200_000),
+            transactionWitnessSet: TransactionWitnessSet()
+        )
+        let bodyHash = try tx.transactionBody.hash()
+        let leaf = try HDWallet.fromMnemonic(mnemonic: mnemonic).derive(fromPath: "\(accountPath)/0/0")
+        let valid = try BIP32ED25519PrivateKey(privateKey: Data(leaf.xPrivateKey), chainCode: Data(leaf.chainCode)).sign(message: bodyHash)
+        let transport = MockLedgerTransport(
+            responses: [Data(), Data(), Data(), Data(), Data(), hash ?? bodyHash, signature ?? valid]
+        )
+        let session = LedgerSignSession(transport: transport, network: .preprod, derivation: derivation)
+        return try await session.sign(HardwareSignRequest(
+            requestId: "r", unsigned: tx, spentUTxOs: [UTxO(input: input, output: output)],
+            addressPaths: [address: "\(accountPath)/\(path)"], masterFingerprint: Data(count: 4), origin: "t"
+        ))
+    }
+
+    @Test("A tx-confirm reply that is not a 32-byte hash is refused", arguments: [0, 31, 33])
+    func txHashLength(count: Int) async throws {
+        await #expect(throws: LedgerError.self) { _ = try await sign(hash: Data(repeating: 0xAA, count: count)) }
+        _ = try await sign()
+    }
+
+    @Test("A 64-byte signature that does not verify is refused")
+    func invalidSignature() async throws {
+        await #expect(throws: HardwareWalletError.self) { _ = try await sign(signature: Data(repeating: 0xAB, count: 64)) }
+    }
+
+    @Test("A path that does not lead to the spent address is refused before the device is asked")
+    func wrongPath() async throws {
+        await #expect(throws: HardwareWalletError.self) { _ = try await sign(path: "0/1") }
+    }
+
+    @Test("A frame without content is refused while the message is incomplete")
+    func emptyFrame() throws {
+        var reassembler = LedgerFraming.Reassembler(channelIncluded: true)
+        #expect(try reassembler.push(Data([0x01, 0x01, 0x05, 0x00, 0x00, 0x00, 0x04, 0xAA])) == nil)
+        #expect(throws: LedgerError.self) { _ = try reassembler.push(Data([0x01, 0x01, 0x05, 0x00, 0x01])) }
+    }
+
     // MARK: - On-device address confirmation
 
     @Test("verifyAddress checks the returned address, then asks the device to display it")
@@ -115,5 +164,14 @@ struct LedgerSecurityRegressionTests {
         #expect(APDU.mtu(fromInferReply: Data([0x08])) == nil)
         #expect(APDU.mtu(fromInferReply: Data([0x08, 0x00, 0x00, 0x00, 0x01, 0x03])) == nil)
         #expect(APDU.mtu(fromInferReply: Data([0x07, 0x00, 0x00, 0x00, 0x01, 0x99])) == nil)
+    }
+
+    @Test("Packets of another channel are the late reply to an earlier request, and are passed over")
+    func lateUSBReply() throws {
+        let late = LedgerFraming.frame(message: Data(repeating: 0xEE, count: 100), channel: 7, packetSize: 64)
+        let reply = LedgerFraming.frame(message: Data([0x01, 0x90, 0x00]), channel: 8, packetSize: 64)
+        var reassembler = LedgerFraming.Reassembler(channelIncluded: true, channel: 8)
+        for packet in late { #expect(try reassembler.push(packet) == nil) }
+        #expect(try reassembler.push(reply[0]) == Data([0x01, 0x90, 0x00]))
     }
 }

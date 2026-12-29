@@ -60,6 +60,8 @@ public enum TrezorProtocolV1 {
             guard first == TrezorProtocolV1.reportMarker else {
                 throw TrezorError.malformedResponse("Trezor report missing 0x3f marker (got 0x\(String(first, radix: 16))).")
             }
+            // A report without content would never bring the message closer to its end.
+            guard report.count > 1 else { throw TrezorError.malformedResponse("Trezor report without content.") }
             stream.append(report.dropFirst())
 
             if messageType == nil {

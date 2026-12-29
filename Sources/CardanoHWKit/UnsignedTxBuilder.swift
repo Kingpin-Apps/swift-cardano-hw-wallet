@@ -24,14 +24,17 @@ public struct UnsignedBuildResult: Sendable {
 public enum UnsignedTxBuilder {
 
     /// Build an unsigned transaction spending from `candidateUTxOs` to `outputs`, returning change to
-    /// `changeAddress`. `signerCount` sets the fee estimator's witness count (the number of distinct
-    /// keys the device will add — 1 for a payment-only base-address send).
+    /// `changeAddress`.
+    ///
+    /// - Parameter signerCount: The number of witnesses the fee pays for. Leave it `nil` to count the
+    ///   distinct keys behind the inputs that coin selection chose, the stake certificates and the
+    ///   withdrawals. DRep, pool and committee keys are not counted. A number that is too low gives a fee the ledger refuses once every key has signed.
     public static func buildUnsigned(
         context: any ChainContext,
         candidateUTxOs: [UTxO],
         outputs: [TransactionOutput],
         changeAddress: Address,
-        signerCount: Int = 1,
+        signerCount: Int? = nil,
         ttl: SlotNumber? = nil,
         auxiliaryData: AuxiliaryData? = nil,
         certificates: [Certificate]? = nil,
@@ -47,8 +50,63 @@ public enum UnsignedTxBuilder {
             throw HardwareWalletError.invalidRequest("A transaction needs at least one output.")
         }
 
+        // A higher fee can make coin selection take another input, and with it another key, so build
+        // again until the fee covers every signer. The count only ever rises, and the keys behind the
+        // candidates bound it.
+        var witnesses = max(1, signerCount ?? 1)
+        while true {
+            let result = try await build(
+                context: context, candidateUTxOs: candidateUTxOs, outputs: outputs, changeAddress: changeAddress,
+                witnesses: witnesses, ttl: ttl, auxiliaryData: auxiliaryData, certificates: certificates, withdrawals: withdrawals
+            )
+            guard signerCount == nil else { return result }
+            let needed = requiredWitnesses(spending: result.spentUTxOs, certificates: certificates, withdrawals: withdrawals)
+            guard needed > witnesses else { return result }
+            witnesses = needed
+        }
+    }
+
+    /// The number of distinct keys that have to sign: the payment keys of the inputs and the stake keys
+    /// of the certificates and withdrawals. Script credentials need no key.
+    static func requiredWitnesses(spending utxos: [UTxO], certificates: [Certificate]?, withdrawals: Withdrawals?) -> Int {
+        var keys = Set<Data>()
+        for utxo in utxos {
+            if case .verificationKeyHash(let hash)? = utxo.output.address.paymentPart { keys.insert(hash.payload) }
+        }
+        for certificate in certificates ?? [] {
+            let credential: StakeCredential? = switch certificate {
+            case .stakeDeregistration(let c): c.stakeCredential
+            case .stakeDelegation(let c): c.stakeCredential
+            case .register(let c): c.stakeCredential
+            case .unregister(let c): c.stakeCredential
+            case .voteDelegate(let c): c.stakeCredential
+            case .stakeVoteDelegate(let c): c.stakeCredential
+            case .stakeRegisterDelegate(let c): c.stakeCredential
+            case .voteRegisterDelegate(let c): c.stakeCredential
+            case .stakeVoteRegisterDelegate(let c): c.stakeCredential
+            default: nil
+            }
+            if case .verificationKeyHash(let hash)? = credential?.credential { keys.insert(hash.payload) }
+        }
+        for account in withdrawals?.data.keys ?? [] where account.count == 29 && account[account.startIndex] >> 4 == 0b1110 {
+            keys.insert(Data(account.dropFirst()))
+        }
+        return max(1, keys.count)
+    }
+
+    private static func build(
+        context: any ChainContext,
+        candidateUTxOs: [UTxO],
+        outputs: [TransactionOutput],
+        changeAddress: Address,
+        witnesses: Int,
+        ttl: SlotNumber?,
+        auxiliaryData: AuxiliaryData?,
+        certificates: [Certificate]?,
+        withdrawals: Withdrawals?
+    ) async throws -> UnsignedBuildResult {
         let builder = TxBuilder(context: context)
-        builder.witnessOverride = max(1, signerCount)
+        builder.witnessOverride = witnesses
         builder.potentialInputs = candidateUTxOs
         do {
             for output in outputs { _ = try builder.addOutput(output) }

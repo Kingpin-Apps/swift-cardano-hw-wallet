@@ -30,7 +30,8 @@ wallet never touches a private key.
   [swift-cardano-chain](https://github.com/Kingpin-Apps/swift-cardano-chain), and
   [swift-cardano-txbuilder](https://github.com/Kingpin-Apps/swift-cardano-txbuilder); Ledger BLE uses
   a vendored, hardened copy of Ledger's `hw-transport-ios-ble` (MIT), Keystone uses `keystone-sdk-ios`.
-  Strict-concurrency clean.
+  Strict-concurrency clean, except for the vendored Bluetooth module: it is compiled in Swift 5 mode
+  and keeps its state on the main thread instead.
 
 ## Platform matrix
 
@@ -50,7 +51,7 @@ is not written yet.
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/Kingpin-Apps/swift-cardano-hw-wallet.git", from: "0.1.0")
+.package(url: "https://github.com/Kingpin-Apps/swift-cardano-hw-wallet.git", from: "0.4.0")
 ```
 
 Then add the products you need:
@@ -108,8 +109,8 @@ import CardanoHWKit
 import CardanoHWWalletLedger
 
 let transport = BleLedgerTransport()   // or HidLedgerTransport() on macOS
-let session = LedgerSignSession(transport: transport, network: .mainnet)
-let account = try await session.importAccount(network: .mainnet, accountIndex: 0)
+let importer = LedgerSignSession(transport: transport, network: .mainnet)
+let account = try await importer.importAccount(network: .mainnet, accountIndex: 0)
 // account.accountXPub  → 64-byte account extended public key
 // account.accountPath  → "m/1852'/1815'/0'"
 ```
@@ -138,6 +139,9 @@ let build = try await UnsignedTxBuilder.buildUnsigned(
 )
 ```
 
+The fee covers one signature for each distinct key behind the chosen inputs, the stake certificates and
+the withdrawals. DRep, pool and committee keys are not counted; the devices cannot sign for them here. Pass `signerCount` only to pay for another number.
+
 ### 4. Sign on the device and merge
 
 ```swift
@@ -150,6 +154,8 @@ let request = HardwareSignRequest(
     origin: "My Wallet"
 )
 
+// Ledger returns signatures only, so the session needs the derivation from step 2 for the public keys.
+let session = LedgerSignSession(transport: transport, network: .mainnet, derivation: derivation)
 let witnessSetHex = try await session.sign(request)          // device shows + confirms, returns witness
 let signedTxHex   = try WitnessMerge.mergedCBORHex(
     unsigned: build.transaction,
@@ -158,9 +164,17 @@ let signedTxHex   = try WitnessMerge.mergedCBORHex(
 // submit signedTxHex via your ChainContext
 ```
 
-`LedgerSignSession.sign` derives each witness public key locally (Ledger returns signatures only) and
-integrity-guards the device's tx hash against `body.hash()`, failing loudly on any serialization
-mismatch.
+Before the device is asked, every signer checks that the request's `spentUTxOs`, `certificates` and
+`withdrawals` are the transaction's and that each input has a path. `LedgerSignSession` also checks that
+each path leads to the right key. `LedgerSignSession` and `TrezorSignSession` then compare the device's
+transaction hash with `body.hash()` and verify every signature against the key the transaction needs; a
+witness that fails throws `HardwareWalletError.invalidWitness`. Keystone signatures are matched to the
+request by its id, but **not** verified: a wrong one shows only when the transaction is submitted.
+
+A request is refused when the transaction uses something the devices would not show or would not sign
+here: minting, collateral, required signers, reference inputs, output datums and reference scripts,
+script data, protocol updates, voting, proposals and treasury fields. Ledger and Trezor refuse
+metadata as well.
 
 ### Trezor
 
@@ -175,10 +189,12 @@ let account = try await trezor.importAccount(network: .mainnet, accountIndex: 0)
 let witnessSetHex = try await trezor.sign(request)
 
 // Newest firmware negotiates THP (v2 / Noise):
-let thp = TrezorSignSession(transport: TrezorTHPSession(link: link), network: .mainnet)
+let channel = TrezorTHPSession(link: link, credentialStore: store, pairing: pairingHandler)
+let thp = TrezorSignSession(transport: channel, network: .mainnet)
 ```
 
-Trezor returns pub_key + signature, so witnesses come straight from the device.
+Trezor returns the public key with each signature. Both are checked: the key has to be the one the
+transaction needs, and the signature has to be valid for it.
 
 ### Keystone (air-gapped QR)
 
@@ -196,10 +212,13 @@ if let account = try importer.ingest(scanned: scannedURString) { /* … */ }
 let qr = try KeystoneQRSession(request: request)
 let frame = qr.nextFrame()                                   // display as an animated QR
 switch try qr.ingest(scanned: scannedURString) {             // feed camera scans
-case .witnessSet(let hex): let signedTxHex = try WitnessMerge.mergedCBORHex(unsigned: request.unsigned, witnessSetHex: hex)
-case .incomplete: break
+case .complete(let hex): let signedTxHex = try WitnessMerge.mergedCBORHex(unsigned: request.unsigned, witnessSetHex: hex)
+case .needMore: break
 }
 ```
+
+Keystone's firmware does not list the **native tokens** in an output on its screen, only the ada. Show the
+tokens in your app before the user signs, and tell them that the device will not.
 
 ### Staking, governance, and native assets
 
@@ -221,12 +240,20 @@ A hardware wallet protects keys, but the host still has to know it is talking to
   `connect(to:)`) with a device the user chose
   (`connectFirst` is deprecated). For USB, `USBHIDDevice.connectedDevices(vendorID:usagePage:)` lists
   attached devices; `open()` refuses to guess when more than one matches and no `locationID` is given.
+  Pass the `locationID` to `HidLedgerTransport` or `TrezorHIDPacketLink`.
+- **Giving up.** A device says nothing while the user reads its screen, so a request can take minutes.
+  Cancel the task to end it, or call `LedgerBLE.disconnect()` or `close()`. A USB read also ends when the
+  device is unplugged or after `readTimeout` (10 minutes unless you set it). An exchange that fails half
+  way closes the connection, so a late answer is never read as the reply to the next request. USB and
+  THP open a new one by themselves; over Bluetooth, connect again.
 - **Trezor THP.** `TrezorTHPSession` runs the full connection process: channel allocation, the Noise
   XX handshake (with the device properties as prologue), **Code Entry pairing** for an unpaired Trezor
   (pass a `TrezorTHPPairingHandler` that asks the user for the 6-digit code; CPace with Elligator2,
   checked against Trezor's firmware vectors), the credential phase (pass a `TrezorTHPCredentialStore`
   so later connections skip pairing), and `ThpCreateNewSession { derive_cardano }`. Without a pairing
-  handler an unpaired Trezor throws `TrezorError.pairingRequired`. `deviceAuthenticated` is true after
+  handler an unpaired Trezor throws `TrezorError.pairingRequired`. A Trezor that calls itself paired is
+  refused unless a stored credential matches it or a `DeviceKeyVerifier` accepts it: the credential store
+  is what recognizes the device, so keep it. `deviceAuthenticated` is true after
   pairing, after a stored-credential match, or when a `DeviceKeyVerifier` (e.g. `.pinned(key)`)
   accepts the device key. QR and NFC pairing are not implemented (current firmware offers only code
   entry). Not yet run against a physical THP Trezor.
@@ -244,13 +271,17 @@ replays a signature over `body.hash()` and the assembled witness both verifies a
 Each signing path is additionally validated against the **vendor's real device code**:
 
 - **Trezor** — the full `CardanoSignTx` dialogue runs against the **trezor-user-env** emulator (real
-  firmware); confirmed `tagCborSets = false` and a verifying witness.
+  firmware), over the library's own framing too: Codec v1 on a Model T, encrypted THP with pairing on a
+  Safe 7.
 - **Ledger** — the staged APDU dialogue runs against **Speculos** with the real `app-cardano` (7.3.1);
-  confirmed the staged protocol, `tagCborSets = false`, and a verifying witness.
+  confirmed the staged protocol and a verifying witness.
 - **Keystone** — the UR codecs run Keystone's real `ur-registry` Rust (iOS FFI), and signing is
   validated against Keystone's open-source firmware Rust (`app_cardano`) run as an offline oracle.
 
-Harnesses live under `Tools/`. Physical BLE/USB pairing, animated-QR camera scan, and a preprod submit
+Both sign the same set of transactions: tokens, Byron outputs, several inputs, certificates, votes,
+withdrawals, and sets with and without CBOR tag 258.
+
+Harnesses live under `Tools/`, with guided checks for a real Ledger in `Tools/ledger-device`. Physical BLE/USB pairing, animated-QR camera scan, and a preprod submit
 remain the only device-gated steps.
 
 ## License

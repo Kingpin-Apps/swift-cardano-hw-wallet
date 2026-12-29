@@ -1,7 +1,7 @@
 import Foundation
 // BleTransport predates Swift-6 concurrency annotations (its `.shared` singleton and protocol aren't
-// Sendable-annotated); `@preconcurrency` downgrades those to warnings. The SDK is internally
-// thread-safe, so `BleLedgerTransport` is `@unchecked Sendable`.
+// Sendable-annotated); `@preconcurrency` downgrades those to warnings. The vendored copy moves every
+// call to the main thread itself, so `BleLedgerTransport` can use it from anywhere.
 @preconcurrency import LedgerBLETransport
 
 /// A ``LedgerTransport`` over Bluetooth, wrapping the vendored Ledger BLE SDK (`LedgerBLETransport`). The SDK owns
@@ -13,10 +13,15 @@ import Foundation
 public final class BleLedgerTransport: LedgerTransport {
     public init() {}
 
+    /// Waits for as long as the user takes to confirm on the device. Cancel the task, or call
+    /// ``LedgerBLE/disconnect()``, to give up: either one ends the connection as well, so that a late
+    /// answer is not taken for the reply to the next APDU.
     public func exchange(_ apdu: Data) async throws -> Data {
         let responseHex: String
         do {
             responseHex = try await BleTransport.shared.exchange(apdu: APDU(data: Array(apdu)))
+        } catch let error as CancellationError {
+            throw error
         } catch {
             throw LedgerError.transport("BLE exchange failed: \(error)")
         }
@@ -99,11 +104,14 @@ public enum LedgerBLE {
         try await connect(to: PeripheralIdentifier(uuid: device.id, name: device.name))
     }
 
-    /// Ask the device to open the Cardano app (no-op if already open).
+    /// Ask the device to open the Cardano app (no-op if already open). The user may have to confirm on the
+    /// device. It restarts its Bluetooth for this; the call returns once the same device is connected again.
+    /// Cancelling the task, or ``disconnect()``, ends it together with the connection.
     public static func openCardanoApp() async throws {
         try await BleTransport.shared.openAppIfNeeded("Cardano")
     }
 
+    /// End the connection at once, together with an exchange or a connection attempt that is going on.
     public static func disconnect() async throws {
         try await BleTransport.shared.disconnect()
     }

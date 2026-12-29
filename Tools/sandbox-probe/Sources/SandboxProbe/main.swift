@@ -15,7 +15,7 @@ struct SandboxProbe {
             case "ledger":
                 let transport = HidLedgerTransport()
                 defer { transport.close() }
-                let apdu = LedgerAPDU.command(ins: LedgerAPDU.INS.getVersion, p1: 0, p2: 0, data: Data())
+                let apdu = try LedgerAPDU.command(ins: LedgerAPDU.INS.getVersion, p1: 0, p2: 0, data: Data())
                 let version = try await transport.exchange(apdu)
                 print("Ledger Cardano app version: \(version.map { String($0) }.joined(separator: "."))")
             case "trezor":

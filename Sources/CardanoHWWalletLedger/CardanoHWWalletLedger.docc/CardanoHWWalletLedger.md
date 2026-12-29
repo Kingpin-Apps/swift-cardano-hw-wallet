@@ -10,7 +10,8 @@ over BLE or macOS USB-HID.
 output (basic → asset groups/tokens → confirm) → fee → ttl → certificates → withdrawals → validity →
 a tx-confirm that returns the body hash → one witness request per path. Ledger returns **signatures
 only** (no public keys), so the session derives each witness key locally via
-``CardanoHWKit/PublicHDDerivation`` and integrity-guards the device tx hash against `body.hash()`.
+``CardanoHWKit/PublicHDDerivation``, compares the device tx hash with `body.hash()` and verifies every
+signature.
 
 The APDU stream is produced by ``LedgerCardanoSerializer`` and verified against the real Ledger
 `app-cardano` (v7.3.1) in the Speculos emulator — see `Tools/emulator-ledger/`.
@@ -21,9 +22,12 @@ Choose a transport:
 - ``HidLedgerTransport`` — IOKit HID + `0x05`/channel framing (macOS).
 
 ```swift
-let session = LedgerSignSession(transport: BleLedgerTransport(), network: .mainnet)
-let account = try await session.importAccount(network: .mainnet, accountIndex: 0)
-let witnessSetHex = try await session.sign(request)   // request built with the derivation
+let transport = BleLedgerTransport()
+let account = try await LedgerSignSession(transport: transport, network: .mainnet)
+    .importAccount(network: .mainnet, accountIndex: 0)
+let derivation = try PublicHDDerivation(accountXPub: account.accountXPub, accountPath: account.accountPath, network: .mainnet)
+let session = LedgerSignSession(transport: transport, network: .mainnet, derivation: derivation)
+let witnessSetHex = try await session.sign(request)
 ```
 
 ## Topics

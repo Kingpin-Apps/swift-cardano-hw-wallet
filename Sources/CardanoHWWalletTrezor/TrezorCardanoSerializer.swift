@@ -92,20 +92,8 @@ public enum TrezorCardanoSerializer {
     private static let signingModeOrdinary: UInt64 = 0   // Trezor `CardanoTxSigningMode.ORDINARY_TRANSACTION`
 
     static func assertInScope(_ body: TransactionBody) throws {
-        func present(_ name: String, _ isThere: Bool) throws {
-            if isThere { throw TrezorError.malformedResponse("Hardware signing does not yet support \(name).") }
-        }
-        // Certificates + withdrawals ARE supported (emitted from the request's device-neutral
-        // descriptions), so `body.certificates` isn't inspected here.
-        try present("minting", body.mint != nil)
-        try present("collateral", (body.collateral?.count ?? 0) > 0)
-        try present("required signers", (body.requiredSigners?.count ?? 0) > 0)
-        try present("a script data hash", body.scriptDataHash != nil)
-        try present("voting procedures", body.votingProcedures != nil)
-        try present("proposal procedures", body.proposalProcedures != nil)
-        for output in body.outputs {
-            try present("output datums", output.datumHash != nil || output.datumOption != nil)
-            try present("reference scripts in outputs", output.script != nil)
+        if let feature = HardwareSigningScope.unsupportedFeature(in: body) {
+            throw TrezorError.malformedResponse(HardwareSigningScope.message(for: feature))
         }
     }
 
@@ -166,7 +154,7 @@ public enum TrezorCardanoSerializer {
         for output in body.outputs {
             let groups = try HardwareAmounts.canonicalGroups(output.amount.multiAsset)
             var w = ProtobufWriter()
-            w.string(1, try output.address.toBech32())         // address
+            w.string(1, try output.address.toText())           // address: Bech32, or Base58 for Byron
             w.varint(3, try HardwareAmounts.lovelace(output.amount))  // amount
             w.varint(4, UInt64(groups.count))                  // asset_groups_count
             w.varint(6, output.postAlonzo ? 1 : 0)             // format: MAP_BABBAGE=1 / ARRAY_LEGACY=0

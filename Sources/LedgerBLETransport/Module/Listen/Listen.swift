@@ -8,9 +8,12 @@
 import Foundation
 import CoreBluetooth
 
-class Listen: TaskOperation {
+class Listen: GATTOperation {
     
     var finished: EmptyResponse?
+    
+    /// Longer than the 30 seconds the user has to answer the system's pairing prompt, which this can bring up.
+    let deadline: TimeInterval = 45
     
     /// The peripheral this operation is for.
     let peripheral: CBPeripheral
@@ -60,12 +63,13 @@ class Listen: TaskOperation {
     }
     
     func complete(withError error: Error?) {
+        let callback = self.callback
+        self.callback = nil
         if let error = error {
             callback?(.failure(error))
         } else {
             callback?(.success)
         }
-        callback = nil
         finished?()
     }
     

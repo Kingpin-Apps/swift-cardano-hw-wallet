@@ -70,7 +70,7 @@ struct TrezorTHPTests {
         for len in [0, 1, 58, 59, 60, 61, 122, 500] {
             let payload = Data((0..<len).map { UInt8(($0 * 31) & 0xff) })
             let control = TrezorTHP.control(TrezorTHP.Control.encryptedTransport, sequence: len % 2)
-            let packets = TrezorTHP.packets(control: control, channel: 0x1234, payload: payload)
+            let packets = try TrezorTHP.packets(control: control, channel: 0x1234, payload: payload)
             for p in packets { #expect(p.count == TrezorTHP.reportSize) }
 
             var reasm = TrezorTHP.Reassembler()
@@ -85,7 +85,7 @@ struct TrezorTHPTests {
     @Test("First packet carries control, channel, and the payload+CRC length")
     func initiationHeader() throws {
         let payload = Data(repeating: 0xAB, count: 10)
-        let packets = TrezorTHP.packets(control: TrezorTHP.Control.handshakeInitRequest, channel: 0xFFFF, payload: payload)
+        let packets = try TrezorTHP.packets(control: TrezorTHP.Control.handshakeInitRequest, channel: 0xFFFF, payload: payload)
         let head = Array(packets[0])
         #expect(head[0] == 0x00)                       // handshake_init_request
         #expect(head[1] == 0xFF && head[2] == 0xFF)    // broadcast channel
@@ -94,7 +94,7 @@ struct TrezorTHPTests {
 
     @Test("A corrupted CRC is rejected")
     func crcRejected() throws {
-        var packets = TrezorTHP.packets(control: TrezorTHP.Control.encryptedTransport, channel: 0x1, payload: Data(repeating: 0x01, count: 20))
+        var packets = try TrezorTHP.packets(control: TrezorTHP.Control.encryptedTransport, channel: 0x1, payload: Data(repeating: 0x01, count: 20))
         var bytes = Array(packets[0])
         bytes[27] ^= 0xFF   // flip a payload byte so the CRC no longer matches
         packets[0] = Data(bytes)
@@ -102,6 +102,22 @@ struct TrezorTHPTests {
         #expect(throws: TrezorError.self) {
             _ = try reasm.push(packets[0])
         }
+    }
+
+    @Test("A payload is limited by the 16-bit length field")
+    func packetSizeLimit() throws {
+        let largest = try TrezorTHP.packets(control: 0x04, channel: 1, payload: Data(count: 65_531))
+        #expect(Array(largest[0][3..<5]) == [0xFF, 0xFF])
+        #expect(throws: TrezorError.self) { _ = try TrezorTHP.packets(control: 0x04, channel: 1, payload: Data(count: 65_532)) }
+    }
+
+    @Test("A continuation without content is refused")
+    func emptyContinuation() throws {
+        var reassembler = TrezorTHP.Reassembler()
+        #expect(try reassembler.push(Data([0x04, 0x00, 0x01, 0x00, 0x10, 0xAA])) == nil)
+        #expect(throws: TrezorError.self) { _ = try reassembler.push(Data([0x80, 0x00, 0x01])) }
+        var v1 = TrezorProtocolV1.Decoder()
+        #expect(throws: TrezorError.self) { _ = try v1.push(Data([0x3F])) }
     }
 
     @Test("Sequence + ACK control bytes set the right bits")
