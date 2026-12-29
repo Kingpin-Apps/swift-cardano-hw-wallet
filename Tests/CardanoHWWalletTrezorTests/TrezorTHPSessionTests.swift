@@ -144,6 +144,19 @@ struct TrezorTHPSessionTests {
         try await deviceRun
     }
 
+    @Test("A Trezor that is busy with another channel gets the same message again")
+    func busy() async throws {
+        let (hostLink, deviceLink) = makeLinks()
+        let device = THPDeviceResponder(link: deviceLink, completionState: 0x01)
+        await device.refuseAsBusy(1)
+        async let deviceRun: Void = device.run(channel: 0x0012)
+        let session = TrezorTHPSession(link: hostLink, deviceKeyVerifier: .acceptAny)
+        try await session.open()
+        let response = try await session.exchange(TrezorMessage(type: 313, payload: Data([0x03])))
+        #expect(response.payload == Data([0x03]))
+        try await deviceRun
+    }
+
     @Test("A known Trezor that fails while connecting does not vouch for the next device", arguments: 0..<4)
     func failedOpenWithKnownDevice(reads: Int) async throws {
         let (hostLink, deviceLink) = makeLinks()
@@ -482,7 +495,21 @@ actor THPDeviceResponder {
         deviceSeq ^= 1
     }
 
+    /// How many of the next data messages are refused as "busy", as a Trezor does while another channel
+    /// is active. Each refusal is sent twice: the second one arrives when the message has been taken.
+    private var busyReplies = 0
+    func refuseAsBusy(_ count: Int) { busyReplies = count }
+
     private func readData() async throws -> (control: UInt8, payload: Data) {
+        while busyReplies > 0 {
+            busyReplies -= 1
+            _ = try await readMessage()
+            for _ in 0..<2 {
+                try await writePackets(try TrezorTHP.packets(control: TrezorTHP.Control.transportError, channel: channel, payload: Data([1])))
+            }
+            // The host answers both refusals, with the same message.
+            _ = try await readMessage()
+        }
         let (control, _, payload) = try await readMessage()
         let seq = (control & 0x10) != 0 ? 1 : 0
         try await writePackets(try TrezorTHP.packets(control: TrezorTHP.ackControl(sequence: seq), channel: channel, payload: Data()))

@@ -391,27 +391,49 @@ public actor TrezorTHPSession: TrezorTransport {
 
     // MARK: - ABP data send / receive
 
+    /// How long to wait before each new attempt when the Trezor is busy with another channel. It gives
+    /// a channel up once nothing was sent on it for a second: one this app cancelled, or just closed.
+    private static let busyBackoff: [Duration] = [.milliseconds(100), .milliseconds(200), .milliseconds(400)]
+        + Array(repeating: .milliseconds(500), count: 10)
+
     /// Send a data message (handshake or encrypted_transport) with the current sequence bit, then wait
-    /// for its acknowledgement before returning.
+    /// for its acknowledgement before returning. A busy Trezor has not taken the message, so the same
+    /// one is sent again.
     private func sendData(control base: UInt8, payload: Data) async throws {
-        try await writePackets(try TrezorTHP.packets(control: TrezorTHP.control(base, sequence: hostSeq), channel: channel, payload: payload))
+        let packets = try TrezorTHP.packets(control: TrezorTHP.control(base, sequence: hostSeq), channel: channel, payload: payload)
+        try await writePackets(packets)
+        var waits = Self.busyBackoff[...]
         while true {
-            let (control, _, _) = try await readMessage()
-            if control & 0xF7 == TrezorTHP.Control.ack {
-                let ackSeq = (control & 0x08) != 0 ? 1 : 0
-                if ackSeq == hostSeq { break }
+            do {
+                let (control, _, _) = try await readMessage()
+                if control & 0xF7 == TrezorTHP.Control.ack {
+                    let ackSeq = (control & 0x08) != 0 ? 1 : 0
+                    if ackSeq == hostSeq { break }
+                }
+            } catch TrezorError.thpTransportError(code: Self.transportBusy) {
+                guard let wait = waits.popFirst() else { throw TrezorError.thpTransportError(code: Self.transportBusy) }
+                try await Task.sleep(for: wait)
+                try await writePackets(packets)
             }
         }
         hostSeq ^= 1
     }
 
-    /// Read a data message, acknowledge it, and return `(control-without-seq, payload)`.
+    /// Read a data message, acknowledge it, and return `(control-without-seq, payload)`. What still
+    /// comes for an earlier attempt of ``sendData(control:payload:)`` is passed over.
     private func readData() async throws -> (control: UInt8, payload: Data) {
-        let (control, _, payload) = try await readMessage()
-        let seq = (control & 0x10) != 0 ? 1 : 0
-        try await writePackets(try TrezorTHP.packets(control: TrezorTHP.ackControl(sequence: seq), channel: channel, payload: Data()))
-        return (control & 0xE7, payload)
+        while true {
+            let message: (control: UInt8, channel: UInt16, payload: Data)
+            do { message = try await readMessage() } catch TrezorError.thpTransportError(code: Self.transportBusy) { continue }
+            if message.control & 0xF7 == TrezorTHP.Control.ack { continue }
+            let seq = (message.control & 0x10) != 0 ? 1 : 0
+            try await writePackets(try TrezorTHP.packets(control: TrezorTHP.ackControl(sequence: seq), channel: channel, payload: Data()))
+            return (message.control & 0xE7, message.payload)
+        }
     }
+
+    /// The THP transport error of a Trezor that is busy with another channel.
+    private static let transportBusy: UInt8 = 1
 
     // MARK: - Packet I/O
 
