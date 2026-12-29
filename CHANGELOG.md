@@ -1,3 +1,21 @@
+## 0.5.0 (2026-12-29)
+
+### BREAKING CHANGE
+
+- `HardwareWalletError` has a new case, `invalidWitness`: a `switch` over all its cases needs it.
+- `Control.packets(control:channel:payload:)` throws when the payload is too large.
+- A sign request is refused when its UTxOs, certificates or withdrawals do not match the transaction, or when the device answers with another key or a signature that does not verify.
+
+### Fix
+
+- **tools**: run the Keystone oracle on Apple silicon and compile the USB probe
+- **trezor**: wait for a Safe 7 that is busy with another channel
+- **ble**: end every Bluetooth operation
+- **ledger**: verify signatures and tell late USB replies apart
+- **trezor**: check witnesses, and drop state after a failed exchange
+- **keystone**: refuse hostile QR payloads and unsupported fields
+- check signers, scope and fee in one place, and end USB waits
+
 ## 0.4.0 (2026-11-18)
 
 ### Feat

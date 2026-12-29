@@ -51,7 +51,7 @@ is not written yet.
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/Kingpin-Apps/swift-cardano-hw-wallet.git", from: "0.4.0")
+.package(url: "https://github.com/Kingpin-Apps/swift-cardano-hw-wallet.git", from: "0.5.0")
 ```
 
 Then add the products you need:
