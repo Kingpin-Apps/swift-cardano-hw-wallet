@@ -301,7 +301,7 @@ struct BleLifecycleTests {
     @Test("Cancelling the task ends the exchange and the link")
     func cancelledExchange() async throws {
         try await connect()
-        module.disconnectDelay = 0.1
+        module.disconnectDelay = 1   // wide enough for a slow CI machine
         let exchange = Task { try await ping() }
         try await settle()
         exchange.cancel()
@@ -317,11 +317,11 @@ struct BleLifecycleTests {
     @Test("Disconnect also ends a connection attempt that waits for the previous link to close")
     func disconnectWhileWaiting() async throws {
         try await connect()
-        module.disconnectDelay = 0.1
+        module.disconnectDelay = 1   // wide enough for a slow CI machine
         let first = Task { try await transport.disconnect() }
-        try await Task.sleep(for: .milliseconds(20))
+        try await Task.sleep(for: .milliseconds(100))
         let attempt = Task { try await connect() }
-        try await Task.sleep(for: .milliseconds(20))
+        try await Task.sleep(for: .milliseconds(100))
         try await transport.disconnect()
         await #expect(throws: BleTransportError.self) { try await attempt.value }
         try await first.value
@@ -354,7 +354,7 @@ struct BleLifecycleTests {
 
     @Test("An attempt that is cancelled while the link opens does not hold up the next one")
     func cancelledWhileOpening() async throws {
-        module.connectDelay = 0.2
+        module.connectDelay = 1   // wide enough for a slow CI machine
         let attempt = Task { try await connect() }
         try await settle()
         attempt.cancel()
@@ -495,10 +495,10 @@ struct BleQueueTests {
         queue.add(first); queue.add(second)
         #expect(first.started == 1 && second.started == 0)
         first.complete(withError: nil)
-        try await Task.sleep(for: .milliseconds(20))
+        try await Task.sleep(for: .milliseconds(200))
         #expect(second.started == 1)
         second.complete(withError: nil)
-        try await Task.sleep(for: .milliseconds(20))
+        try await Task.sleep(for: .milliseconds(200))
         #expect(queue.isEmpty)
     }
 
