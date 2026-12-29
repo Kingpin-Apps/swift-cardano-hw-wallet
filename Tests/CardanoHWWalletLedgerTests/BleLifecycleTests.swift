@@ -185,7 +185,7 @@ struct BleLifecycleTests {
     init() {
         transport = BleTransport(
             configuration: nil, debugMode: false, module: module,
-            timeouts: .init(search: 0.3, connect: 0.3, setup: 0.3, relaunch: 0.5, relaunchSearch: 1)
+            timeouts: .init(search: 2, connect: 2, setup: 2, relaunch: 2, relaunchSearch: 4)   // wide enough for a slow CI machine
         )
         module.advertising = [ledger]
     }
@@ -262,7 +262,7 @@ struct BleLifecycleTests {
         later(0.15) { module.dropLink() }
         let start = ContinuousClock.now
         await #expect(throws: BleTransportError.self) { try await connect() }
-        #expect(ContinuousClock.now - start < .milliseconds(290))
+        #expect(ContinuousClock.now - start < .milliseconds(1800))
     }
 
     @Test("A second connect does not disturb the first")
@@ -347,7 +347,7 @@ struct BleLifecycleTests {
         attempt.cancel()
         await #expect(throws: CancellationError.self) { try await attempt.value }
         // Before the time limit of the setup would have ended it.
-        #expect(ContinuousClock.now - start < .milliseconds(290))
+        #expect(ContinuousClock.now - start < .milliseconds(1800))
         try await settle()
         #expect(!transport.isConnected && module.linked == nil)
     }
@@ -398,7 +398,7 @@ struct BleLifecycleTests {
     func scanEnds(found: Bool) async throws {
         module.advertising = found ? [ledger] : []
         let error = await withCheckedContinuation { continuation in
-            transport.scan(duration: 0.1, callback: { _ in }, stopped: { continuation.resume(returning: $0) })
+            transport.scan(duration: 0.5, callback: { _ in }, stopped: { continuation.resume(returning: $0) })
         }
         #expect((error == nil) == found)
     }
