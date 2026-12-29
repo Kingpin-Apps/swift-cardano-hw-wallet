@@ -1,5 +1,8 @@
 // Start + seed the emulator, then prove the bridge pipeline (enumerate → acquire → Initialize).
-// Usage: node Tools/emulator/bootstrap.mjs
+// Usage: node Tools/emulator/bootstrap.mjs              T2T1 behind the bridge, for TREZOR_EMULATOR=1
+//        node Tools/emulator/bootstrap.mjs direct       T2T1 without a bridge, for TREZOR_EMULATOR=v1
+//        node Tools/emulator/bootstrap.mjs direct T3W1  Safe 7 without a bridge, for TREZOR_EMULATOR=thp
+// Without a bridge the tests reach the emulator's packets through relay.py. `direct` wipes the emulator.
 import { Controller, bridge, MSG, TEST_MNEMONIC } from "./control.mjs";
 
 const log = (...a) => console.log(...a);
@@ -7,6 +10,22 @@ const log = (...a) => console.log(...a);
 const c = new Controller();
 await c.connect();
 log("● connected to controller");
+
+if (process.argv[2] === "direct") {
+  const model = process.argv[3] ?? "T2T1";
+  const steps = [
+    ["bridge-stop", {}],
+    ["emulator-start", { model, wipe: true }],
+    ["emulator-setup", { mnemonic: TEST_MNEMONIC, pin: "", passphrase_protection: false, label: "Emu" }],
+    ["emulator-allow-unsafe-paths", {}],
+  ];
+  for (const [type, args] of steps) {
+    const reply = await c.send(type, args);
+    log(`● ${type}:`, JSON.stringify(reply.response ?? reply));
+    if (reply.success === false && type !== "bridge-stop") process.exit(1);
+  }
+  process.exit(0);
+}
 
 let bg = await c.send("background-check");
 log("● background-check:", JSON.stringify(bg.response ?? bg));

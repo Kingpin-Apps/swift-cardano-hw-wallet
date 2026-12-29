@@ -104,9 +104,19 @@ let package = Package(
                 .product(name: "BigInt", package: "BigInt"),
             ]
         ),
+        // Transactions that the Ledger and Trezor emulator tests both sign. Test code only.
+        .target(
+            name: "EmulatorScenarios",
+            dependencies: [
+                "CardanoHWKit",
+                .product(name: "SwiftCardanoCore", package: "swift-cardano-core"),
+            ],
+            path: "Tests/EmulatorScenarios"
+        ),
         .testTarget(
             name: "CardanoHWWalletLedgerTests",
             dependencies: [
+                "EmulatorScenarios",
                 "CardanoHWWalletLedger",
                 "LedgerBLETransport",
                 .product(name: "SwiftCardanoCore", package: "swift-cardano-core"),
@@ -115,6 +125,7 @@ let package = Package(
         .testTarget(
             name: "CardanoHWWalletTrezorTests",
             dependencies: [
+                "EmulatorScenarios",
                 "CardanoHWWalletTrezor",
                 .product(name: "SwiftCardanoCore", package: "swift-cardano-core"),
             ]

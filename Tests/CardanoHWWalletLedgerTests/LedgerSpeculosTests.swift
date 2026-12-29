@@ -3,6 +3,7 @@ import Foundation
 import Crypto
 import SwiftCardanoCore
 import CardanoHWKit
+import EmulatorScenarios
 @testable import CardanoHWWalletLedger
 
 /// **Live** integration tests that drive the real Ledger `app-cardano` in Speculos over
@@ -152,6 +153,19 @@ struct LedgerSpeculosTests {
         let witnessSetHex = try await request.session.sign(request.request)
         transport.close()
         try Self.expectStakingWitnesses(witnessSetHex, bodyHash: tx.transactionBody.hash(), derivation: derivation)
+    }
+
+    @Test("Each transaction signs, and the device agrees on its hash", .enabled(if: emulatorEnabled), arguments: EmulatorScenario.all)
+    func signs(_ scenario: EmulatorScenario) async throws {
+        let transport = LedgerSpeculosTransport()
+        defer { transport.close() }
+        let account = try await LedgerSignSession(transport: transport, network: .mainnet).importAccount(network: .mainnet, accountIndex: 0)
+        let wallet = try PublicHDDerivation(account: account)
+        let session = LedgerSignSession(
+            transport: transport, network: .mainnet, options: LedgerSigningOptions(tagCborSets: scenario.tagsSets), derivation: wallet
+        )
+        let request = try scenario.request(wallet)
+        #expect(try scenario.problems(in: await session.sign(request), for: request, wallet) == [])
     }
 
     // MARK: - Staking fixtures
