@@ -19,9 +19,10 @@ mkdir -p "$FW/rust/apps/cardano/examples"
 cp "$(dirname "${BASH_SOURCE[0]}")/keystone_oracle.rs" "$FW/rust/apps/cardano/examples/keystone_oracle.rs"
 
 rustup toolchain list | grep -q "$TOOLCHAIN" || rustup toolchain install "$TOOLCHAIN" --profile minimal
-TC_BIN="$HOME/.rustup/toolchains/${TOOLCHAIN}-$(uname -m)-apple-darwin/bin"
+ARCH="$(uname -m)"; [ "$ARCH" = arm64 ] && ARCH=aarch64   # rustup's name for it
+TC_BIN="$HOME/.rustup/toolchains/${TOOLCHAIN}-${ARCH}-apple-darwin/bin"
 
 cd "$FW/rust"
 # A Homebrew Rust in PATH shadows rustup, so call the toolchain's cargo binary directly.
 env PATH="$TC_BIN:$PATH" RUSTC="$TC_BIN/rustc" RUSTUP_TOOLCHAIN="$TOOLCHAIN" \
-  "$TC_BIN/cargo" run --quiet -p app_cardano --example keystone_oracle -- "$BODY_HASH" "${2:-}" "${3:-}"
+  "$TC_BIN/cargo" run --quiet -p app_cardano --example keystone_oracle -- "$BODY_HASH" "${2:-00000000000000000000000000000000}" "${3:-0}"
