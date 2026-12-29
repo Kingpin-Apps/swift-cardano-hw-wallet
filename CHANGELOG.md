@@ -3,7 +3,7 @@
 ### BREAKING CHANGE
 
 - `HardwareWalletError` has a new case, `invalidWitness`: a `switch` over all its cases needs it.
-- `Control.packets(control:channel:payload:)` throws when the payload is too large.
+- `TrezorTHP.packets(control:channel:payload:)` throws when the payload is too large.
 - A sign request is refused when its UTxOs, certificates or withdrawals do not match the transaction, or when the device answers with another key or a signature that does not verify.
 
 ### Fix
