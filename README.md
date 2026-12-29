@@ -271,13 +271,17 @@ replays a signature over `body.hash()` and the assembled witness both verifies a
 Each signing path is additionally validated against the **vendor's real device code**:
 
 - **Trezor** — the full `CardanoSignTx` dialogue runs against the **trezor-user-env** emulator (real
-  firmware); confirmed `tagCborSets = false` and a verifying witness.
+  firmware), over the library's own framing too: Codec v1 on a Model T, encrypted THP with pairing on a
+  Safe 7.
 - **Ledger** — the staged APDU dialogue runs against **Speculos** with the real `app-cardano` (7.3.1);
-  confirmed the staged protocol, `tagCborSets = false`, and a verifying witness.
+  confirmed the staged protocol and a verifying witness.
 - **Keystone** — the UR codecs run Keystone's real `ur-registry` Rust (iOS FFI), and signing is
   validated against Keystone's open-source firmware Rust (`app_cardano`) run as an offline oracle.
 
-Harnesses live under `Tools/`. Physical BLE/USB pairing, animated-QR camera scan, and a preprod submit
+Both sign the same set of transactions: tokens, Byron outputs, several inputs, certificates, votes,
+withdrawals, and sets with and without CBOR tag 258.
+
+Harnesses live under `Tools/`, with guided checks for a real Ledger in `Tools/ledger-device`. Physical BLE/USB pairing, animated-QR camera scan, and a preprod submit
 remain the only device-gated steps.
 
 ## License
